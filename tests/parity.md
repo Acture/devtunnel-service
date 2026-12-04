@@ -103,7 +103,7 @@ function. No existing tests were deleted or disabled.
 `src/fake_management.rs` compiles only under `cfg(test)`. The server binds
 127.0.0.1 on an ephemeral port and has no forwarding implementation. The client
 maps `cp.localhost` to that socket, disables proxies and redirects, and trusts
-only a runtime-generated test certificate added to its trust store; verification
+a runtime-generated test certificate added to its trust store; verification
 is never disabled. Socket reads/writes and client calls are bounded. Synthetic
 CLI tokens, IDs and responses are used throughout. The retained request trace
 contains method, path/query, headers, body, and the supplied response.
@@ -116,6 +116,11 @@ unregister run unchanged. Failure cases assert no update/port/endpoint side
 effects. Auth rotation tests distinguish the initial token from subsequent auth.
 This extends the OSS-330 SDK error-retention tests rather than repeating their
 Display/source/body preservation matrix.
+
+Tests using the real signal-aware action entry share a test-only async mutex with
+the existing process-wide SIGTERM/SIGINT test. This prevents that test's signals
+from cancelling another test's action; it does not alter production signal
+handling or serialize unrelated tests.
 
 Management action tests are in-process and assert returned errors and output;
 process exit codes are tested by the independent executable/wheel black box.

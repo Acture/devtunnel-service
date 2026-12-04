@@ -268,6 +268,7 @@ impl Fixture {
 		action: Action,
 		server: &FakeManagement,
 	) -> (crate::error::Result<()>, String) {
+		let _signals = host::SIGNAL_TEST_LOCK.lock().await;
 		let mut output = Vec::new();
 		let result = host::run_with_service(
 			action,

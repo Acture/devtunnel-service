@@ -28,6 +28,10 @@ pub(crate) const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// the unit after 30 s.
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
+// Process-wide signal tests must not terminate another test's real action entry.
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
 	Host,
@@ -727,6 +731,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn sigterm_and_sigint_end_hosting() {
+		let _signals = SIGNAL_TEST_LOCK.lock().await;
 		for (flag, name) in [("-TERM", "SIGTERM"), ("-INT", "SIGINT")] {
 			let signal = shutdown_signal().unwrap();
 			let status = std::process::Command::new("kill")

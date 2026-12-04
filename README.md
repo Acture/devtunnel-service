@@ -80,7 +80,7 @@ installed command.
 
 ### Build from source
 
-Building 0.2.0 needs Rust 1.88 or newer, a C toolchain and perl (OpenSSL is
+Building 0.2.0 needs Rust 1.89 or newer, a C toolchain and perl (OpenSSL is
 vendored and built from source):
 
 ```bash
@@ -287,9 +287,11 @@ cargo test
 cargo audit
 ```
 
-`cargo audit` reads `.cargo/audit.toml`, which records why each accepted
-advisory is acceptable; all of them come from the russh version that the SDK
-pins. Rust tests use no network, real devtunnel CLI or systemd.
+`cargo audit` reads `.cargo/audit.toml`; no advisories are ignored. The official
+SDK snapshot, maintained SSH dependencies and relay compatibility patch are
+documented in [the dependency audit](docs/security/OSS-330.md). Rust tests use
+no external network, real devtunnel CLI or systemd; SDK protocol tests use local
+in-memory streams and loopback sockets.
 
 The Python implementation, while both live in this tree:
 

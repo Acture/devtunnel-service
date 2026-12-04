@@ -1,0 +1,46 @@
+# Official Microsoft SDK snapshot
+
+Source: <https://github.com/microsoft/dev-tunnels/tree/bb2a7dbdc56312b01b86be6eb8ce9cda7bb932a2/rs>.
+Version: `tunnels 0.1.0`; commit `bb2a7dbdc56312b01b86be6eb8ce9cda7bb932a2`.
+License: MIT, copied from that commit's root `LICENSE`. This is not the unrelated
+crates.io package named `tunnels`. `Cargo.toml.upstream` is the original manifest.
+All `rs/src` files are retained. The root workspace lockfile
+is authoritative. `UPSTREAM-SHA256.json` records the original files.
+
+Local changes for OSS-330:
+
+- `Cargo.toml`: use maintained russh 0.65.4 with ring, RSA and compression;
+  remove the separate russh-keys and old handler async-trait dependency; use
+  rand 0.10 for the current key generator and keep rand 0.8 for upstream HTTP
+  retry jitter and tests.
+  TLS still uses the official SDK's reqwest/tungstenite vendored OpenSSL features.
+  Raise the declared Rust minimum to 1.89, matching russh. Add license/publish
+  metadata. Upgrade the optional instrumentation API to opentelemetry 0.32
+  without its default features, avoiding the obsolete opentelemetry_api package.
+- `relay_tunnel_host.rs`: adapt handlers to mutable references and explicit
+  channel acceptance; switch non-secret channel buffers to Vec/Bytes API;
+  preserve RSA-2048 generation, canonical `ssh-rsa` endpoint blobs and SHA-256/
+  SHA-512 signatures (do not newly offer SHA-1); preserve the outer relay's
+  anonymous none-KEX/none-cipher protocol and inner SSH encryption/compression.
+  New APIs represent a key's hash separately, so one private key replaces the
+  two old hash-specific copies. The empty outer key preference opts into the
+  documented, narrowly guarded compatibility patch in `../russh`.
+- `relay_tunnel_client.rs`: adapt the same APIs and authentication result;
+  keep endpoint bare-key pinning and fail closed for certificates. Preserve
+  channel EOF/close behavior and return streams with the current message type.
+- `security_tests.rs`: actual SDK entrypoint tests, using in-memory streams,
+  for the relay wire protocol, forged channel messages, transport/name-list/
+  agent limits, streaming decompression and encrypted RSA forwarding.
+- `http_client.rs`: rename telemetry `record_exception` to `record_error`;
+  update three existing test predicates for strict clippy. The optional
+  instrumentation feature is compilation-checked too.
+- `ws.rs`: one local `result_large_err` lint annotation preserves the upstream
+  public error representation; no runtime behavior or audit policy changes.
+- `contracts/tunnel_port.rs`: remove trailing comment whitespace for rustfmt.
+- `rustfmt.toml`: preserve upstream spaces independently of application tabs.
+
+Maintenance: diff this directory against the exact official commit above before
+refreshing it. Prefer an official SDK release supporting maintained russh when
+available; rerun the local protocol tests and the native architecture CI before
+removing either adapter. Do not replace the SDK snapshot with a package sharing
+its name on crates.io.

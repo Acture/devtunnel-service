@@ -170,10 +170,18 @@ fn dry_run_prints_units_only() {
 
 #[test]
 fn uv_cache_entry_point_is_noted_then_refused() {
-	// Cargo's per-target scratch directory lies outside /tmp, so the note must
-	// name UV_CACHE_DIR rather than a temporary directory.
+	// A caller may place Cargo's target under /tmp or /var/tmp. Those roots
+	// take precedence over the nested UV cache in the diagnostic; either way
+	// installation must refuse the same non-persistent executable.
 	let scratch = Scratch::under(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")));
 	let entry = scratch.path("uv/archive-v0/abc/bin/devtunnel-service");
+	let enclosing = if entry.starts_with("/tmp") {
+		PathBuf::from("/tmp")
+	} else if entry.starts_with("/var/tmp") {
+		PathBuf::from("/var/tmp")
+	} else {
+		scratch.path("uv")
+	};
 	let args = ["--name", "example", "--port", "4000", "--entry-point"];
 	let mut dry_run = args.to_vec();
 	dry_run.extend([entry.to_str().unwrap(), "--dry-run"]);
@@ -186,7 +194,7 @@ fn uv_cache_entry_point_is_noted_then_refused() {
 			 devtunnel-service, the Debian package or Homebrew) and run that command, or pass \
 			 --entry-point.\n",
 			entry.display(),
-			scratch.path("uv").display()
+			enclosing.display()
 		)
 	);
 	assert_eq!(output.status.code(), Some(0));

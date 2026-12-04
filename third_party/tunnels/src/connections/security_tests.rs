@@ -397,12 +397,29 @@ async fn sdk_inner_ssh_rsa_compression_and_forwarding_round_trip() {
                 let mut reply = [0; 5];
                 stream.read_exact(&mut reply).await.unwrap();
                 assert_eq!(&reply, b"reply");
-                connection.close().await;
+                // Keep one real connection alive past session shutdown so the
+                // queue failure is observable, rather than only testing a mock.
+                // Other combinations retain the explicit channel-close path.
+                let test_closed_send =
+                    compression == russh::compression::NONE && hash == russh::keys::HashAlg::Sha256;
+                let mut closed_connection = if test_closed_send {
+                    Some(connection)
+                } else {
+                    connection.close().await;
+                    None
+                };
                 client
                     .disconnect(russh::Disconnect::ByApplication, "done", "en")
                     .await
                     .unwrap();
                 let _ = server.await.unwrap();
+                if let Some(connection) = &mut closed_connection {
+                    for payload in [b"unsent-after-shutdown".as_slice(), b""] {
+                        let error = connection.send(payload).await.unwrap_err();
+                        assert_eq!(error.0, payload);
+                        assert_eq!(error.to_string(), "channel closed");
+                    }
+                }
             })
             .await
             .expect("inner SSH round trip timed out");

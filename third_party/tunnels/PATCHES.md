@@ -38,9 +38,26 @@ Local changes for OSS-330:
   production configurations and raw packets without cloud relay credentials.
 - `http_client.rs`: rename telemetry `record_exception` to `record_error`;
   update three existing test predicates for strict clippy. The optional
-  instrumentation feature is compilation-checked too.
-- `ws.rs`: one local `result_large_err` lint annotation preserves the upstream
-  public error representation; no runtime behavior or audit policy changes.
+  instrumentation feature is compilation-checked too. Current-stable follow-up
+  adapts response-error construction/matching and removes the three upstream
+  `result_large_err` allowances after shrinking the shared error variant.
+- `management/errors.rs`: store `HttpError::ResponseError` as
+  `Box<ResponseError>` so HTTP and enclosing tunnel results stay small. URL,
+  status, body, request ID, Display and Error::source behavior are unchanged;
+  no From conversion is added or removed. This is a source-level public API
+  change: direct constructors must box the response; nested value patterns
+  must bind and dereference the box. Field access through a bound response
+  continues to work. All repository construction and matching sites are adapted.
+- `ws.rs`: box the same HTTP response value on proxy rejection and remove the
+  prior local large-error allowance. Local HTTP/proxy regressions preserve
+  response details, authentication-status classification and source semantics.
+- Current-stable follow-up also removes a redundant host-ID format borrow and
+  changes `ForwardedPortConnection::send` from `Result<(), ()>` to
+  `Result<(), tokio::sync::mpsc::error::SendError<Vec<u8>>>`. It still reports
+  queue acceptance, not peer delivery; a closed session queue returns the
+  rejected payload. Callers matching `Err(())` must adapt; repository callers
+  use `is_err()`/`unwrap()` and retain their behavior. The real encrypted-session
+  regression now verifies rejected data, including empty data, after shutdown.
 - `contracts/tunnel_port.rs`: remove trailing comment whitespace for rustfmt.
 - `rustfmt.toml`: preserve upstream spaces independently of application tabs.
 

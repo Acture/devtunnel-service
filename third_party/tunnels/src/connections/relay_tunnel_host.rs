@@ -243,7 +243,7 @@ impl RelayTunnelHost {
         self.mgmt
             .delete_tunnel_endpoints(
                 &self.locator,
-                &format!("{}-relay", &self.host_id.to_string()),
+                &format!("{}-relay", self.host_id),
                 NO_REQUEST_OPTIONS,
             )
             .await
@@ -483,12 +483,13 @@ pub struct ForwardedPortConnection {
 }
 
 impl ForwardedPortConnection {
-    /// Sends data on the connection.
-    pub async fn send(&mut self, d: &[u8]) -> Result<(), ()> {
+    /// Queues data for the session. Success does not imply delivery to the peer.
+    /// If the session queue is closed, returns the data that could not be queued.
+    pub async fn send(&mut self, d: &[u8]) -> Result<(), mpsc::error::SendError<Vec<u8>>> {
         self.handle
             .data(self.channel, d.to_vec())
             .await
-            .map_err(|_| ())
+            .map_err(|data| mpsc::error::SendError(data.to_vec()))
     }
 
     /// Receives data from the connection, returning None when it's closed.

@@ -153,7 +153,6 @@ impl TunnelManagementClient {
     }
 
     /// Gets cluster recommendations for tunnel creation based on capacity and availability.
-    #[allow(clippy::result_large_err)]
     pub async fn get_cluster_recommendations(
         &self,
         preferred_cluster_id: Option<&str>,
@@ -402,12 +401,12 @@ impl TunnelManagementClient {
                 .and_then(|h| h.to_str().ok())
                 .map(|s| s.to_owned());
 
-            Err(HttpError::ResponseError(ResponseError {
+            Err(HttpError::ResponseError(Box::new(ResponseError {
                 url: url_clone,
                 status_code: res.status(),
                 data: res.text().await.ok(),
                 request_id,
-            }))
+            })))
         }
     }
 
@@ -440,17 +439,16 @@ impl TunnelManagementClient {
                 .and_then(|h| h.to_str().ok())
                 .map(|s| s.to_owned());
 
-            Err(HttpError::ResponseError(ResponseError {
+            Err(HttpError::ResponseError(Box::new(ResponseError {
                 url: url_clone,
                 status_code: res.status(),
                 data: res.text().await.ok(),
                 request_id,
-            }))
+            })))
         }
     }
 
     /// Requests cluster recommendations and reports whether the provider authorization was rejected.
-    #[allow(clippy::result_large_err)]
     async fn get_cluster_recommendations_internal(
         &self,
         preferred_cluster_id: Option<&str>,
@@ -488,7 +486,6 @@ impl TunnelManagementClient {
         }
     }
 
-    #[allow(clippy::result_large_err)]
     async fn send_cluster_recommendations_request(
         &self,
         preferred_cluster_id: Option<&str>,
@@ -681,10 +678,8 @@ struct ClusterRecommendationsResult {
 fn is_unauthorized(error: &HttpError) -> bool {
     matches!(
         error,
-        HttpError::ResponseError(ResponseError {
-            status_code,
-            ..
-        }) if status_code.as_u16() == 401 || status_code.as_u16() == 403
+        HttpError::ResponseError(response)
+            if response.status_code.as_u16() == 401 || response.status_code.as_u16() == 403
     )
 }
 
@@ -1057,6 +1052,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_errors_preserve_details_and_source_semantics() {
+        use std::error::Error;
+
+        timeout(Duration::from_secs(10), async {
+            let body = r#"{"title":"denied","detail":"request rejected"}"#;
+            for delete in [false, true] {
+                for status in [401, 403, 409, 503] {
+                    let server = TestServer::start(vec![TestResponse {
+                        status,
+                        body: body.to_owned(),
+                    }])
+                    .await;
+                    let client = test_client(&server, Authorization::Anonymous);
+                    let url = client.build_uri(None, "/tunnels/failed");
+                    let method = if delete { reqwest::Method::DELETE } else { reqwest::Method::GET };
+                    let request = reqwest::Request::new(method, url.clone());
+                    let error = if delete {
+                        client.execute_no_response("test", request).await.unwrap_err()
+                    } else {
+                        client.execute_json::<Tunnel>("test", request).await.unwrap_err()
+                    };
+                    assert_eq!(super::is_unauthorized(&error), matches!(status, 401 | 403));
+                    assert!(error.source().is_none());
+                    let super::HttpError::ResponseError(response) = &error else {
+                        panic!("expected HTTP response error: {error}");
+                    };
+                    assert_eq!(response.url, url);
+                    assert_eq!(response.status_code.as_u16(), status);
+                    assert_eq!(response.data.as_deref(), Some(body));
+                    assert_eq!(response.request_id.as_deref(), Some("fixture-request"));
+                    let details = response.get_details().unwrap();
+                    assert_eq!(details.title.as_deref(), Some("denied"));
+                    assert_eq!(details.detail.as_deref(), Some("request rejected"));
+                    assert_eq!(error.to_string(), format!(
+                        "response error: HTTP status {} from {url} (request ID fixture-request): {body}",
+                        response.status_code,
+                    ));
+                    assert_eq!(server.finish().await.len(), 1);
+                }
+            }
+
+            // A decode failure remains the original reqwest error, including
+            // its source chain; boxing HTTP responses must not flatten it.
+            let server = TestServer::start(vec![TestResponse::ok("not json".to_owned())]).await;
+            let client = test_client(&server, Authorization::Anonymous);
+            let request = reqwest::Request::new(reqwest::Method::GET, client.build_uri(None, "/bad-json"));
+            let error = client.execute_json::<Tunnel>("test", request).await.unwrap_err();
+            let super::HttpError::ConnectionError(inner) = &error else {
+                panic!("expected decode error: {error}");
+            };
+            assert!(inner.is_decode());
+            assert!(std::ptr::eq(error.source().unwrap().downcast_ref::<reqwest::Error>().unwrap(), inner));
+            assert!(inner.source().is_some());
+            assert_eq!(error.to_string(), format!("connection error: {inner}"));
+            assert_eq!(server.finish().await.len(), 1);
+        }).await.expect("HTTP error preservation timed out");
+    }
+
+    #[tokio::test]
     async fn get_cluster_recommendations_includes_optional_query_parameters() {
         let server = TestServer::start(vec![TestResponse::ok(recommendation_response(Some(
             "recommended",
@@ -1392,7 +1446,7 @@ mod tests {
 
         fn as_http(&self) -> String {
             format!(
-                "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nVsSaaS-Request-Id: fixture-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 self.status,
                 self.body.len(),
                 self.body

@@ -280,7 +280,7 @@ pub(crate) async fn connect_via_proxy(
             .map_err(TunnelError::ProxyAddressInvalid)?;
         return Err(TunnelError::HttpError {
             reason: "error sending tunnel CONNECT request",
-            error: HttpError::ResponseError(ResponseError {
+            error: HttpError::ResponseError(Box::new(ResponseError {
                 url: proxy_url,
                 status_code: res.status(),
                 data: {
@@ -292,7 +292,7 @@ pub(crate) async fn connect_via_proxy(
                         .ok()
                 },
                 request_id: None,
-            }),
+            })),
         });
     }
 
@@ -312,7 +312,6 @@ pub(crate) async fn connect_via_proxy(
 
 /// Creates a websocket request with additional headers. This is annoyingly
 /// complicated. https://github.com/snapview/tungstenite-rs/issues/107
-#[allow(clippy::result_large_err)] // Preserve the SDK's public TunnelError representation.
 pub(crate) fn build_websocket_request(
     url: &str,
     extra_headers: &[(&str, &str)],
@@ -356,6 +355,43 @@ mod test {
     use tokio_tungstenite::connect_async;
 
     use super::{build_websocket_request, AsyncRWWebSocket, AsyncRWWebSocketOptions};
+
+    #[tokio::test]
+    async fn proxy_rejection_preserves_http_error() {
+        use std::error::Error;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                    assert!(request.len() < 4096);
+                }
+                assert!(request.starts_with(b"CONNECT example.invalid:443 HTTP/1.1\r\n"));
+                stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 12\r\nConnection: close\r\n\r\nproxy denied").await.unwrap();
+            });
+            let request = build_websocket_request("wss://example.invalid/relay", &[]).unwrap();
+            let error = super::connect_via_proxy(request, &proxy).await.unwrap_err();
+            server.await.unwrap();
+            assert!(error.source().is_none());
+            let super::TunnelError::HttpError { error: inner, reason } = &error else {
+                panic!("expected HTTP proxy rejection: {error}");
+            };
+            assert_eq!(*reason, "error sending tunnel CONNECT request");
+            assert!(inner.source().is_none());
+            let super::HttpError::ResponseError(response) = inner else {
+                panic!("expected preserved proxy response: {inner}");
+            };
+            assert_eq!(response.url.as_str(), format!("{proxy}/"));
+            assert_eq!(response.status_code.as_u16(), 407);
+            assert_eq!(response.data.as_deref(), Some("proxy denied"));
+            assert_eq!(response.request_id, None);
+            assert_eq!(error.to_string(), format!("{reason}: {inner}"));
+        }).await.expect("proxy error preservation timed out");
+    }
 
     #[tokio::test]
     async fn test_websocket_stream() {

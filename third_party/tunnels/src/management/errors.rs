@@ -17,7 +17,7 @@ pub enum HttpError {
     /// An error during connection to the remote.
     ConnectionError(reqwest::Error),
     /// An error returned from the remote server.
-    ResponseError(ResponseError),
+    ResponseError(Box<ResponseError>),
     /// An error was returned from the authorization callback.
     AuthorizationError(String),
 }

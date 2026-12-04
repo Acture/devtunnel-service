@@ -405,7 +405,7 @@ def main():
                 expected_ports += [5000]
             assert written == {
                 "tunnel_id": "sample.usw2",
-                "binary": "/bin/sh",
+                "binary": str(Path("/bin/sh").resolve()),
                 "ports": expected_ports,
                 "allow_anonymous": False,
             }, written

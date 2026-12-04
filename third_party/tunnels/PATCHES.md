@@ -31,6 +31,11 @@ Local changes for OSS-330:
 - `security_tests.rs`: actual SDK entrypoint tests, using in-memory streams,
   for the relay wire protocol, forged channel messages, transport/name-list/
   agent limits, streaming decompression and encrypted RSA forwarding.
+  Review follow-up adapts the independent reviewer's local peer probes into
+  the root default SDK suite: exactly one unknown-channel failure with its
+  recipient/reason, continued rekey/custom-channel data/close, and exact
+  1,024/1,025-entry plus 16 KiB name-list boundaries. These exercise the actual
+  production configurations and raw packets without cloud relay credentials.
 - `http_client.rs`: rename telemetry `record_exception` to `record_error`;
   update three existing test predicates for strict clippy. The optional
   instrumentation feature is compilation-checked too.

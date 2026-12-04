@@ -103,7 +103,7 @@ mod name_list {
                     if name.is_empty() || !name.is_ascii() {
                         return Err(ssh_encoding::Error::CharacterEncoding);
                     }
-                    if list.len() > MAX_NAME_LIST_ENTRIES {
+                    if list.len() >= MAX_NAME_LIST_ENTRIES {
                         Err(ssh_encoding::Error::Length)
                     } else {
                         list.push(name.into());

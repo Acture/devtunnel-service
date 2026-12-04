@@ -79,7 +79,7 @@ fn relay_kex(host_key: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn sdk_relay_none_handshake_custom_channel_and_data() {
+async fn sdk_relay_rejects_unknown_channel_once_then_rekeys_and_forwards() {
     timeout(DEADLINE, async {
         let (client_io, mut relay) = duplex(1024 * 1024);
         let connect = tokio::spawn(RelayTunnelHost::make_ssh_client(client_io));
@@ -96,6 +96,38 @@ async fn sdk_relay_none_handshake_custom_channel_and_data() {
         send_packet(&mut relay, &[21]).await;
         let (client, mut events) = connect.await.unwrap().unwrap();
 
+        // Exercise the production SDK handler's false branch and inspect the
+        // wire response, including the peer's recipient ID and failure reason.
+        let mut unknown = vec![90];
+        string(&mut unknown, b"unsupported-local-channel");
+        unknown.extend_from_slice(&7u32.to_be_bytes());
+        unknown.extend_from_slice(&(1024 * 1024u32).to_be_bytes());
+        unknown.extend_from_slice(&32768u32.to_be_bytes());
+        send_packet(&mut relay, &unknown).await;
+        let rejection = read_packet(&mut relay).await;
+        assert_eq!(rejection[0], 92);
+        assert_eq!(&rejection[1..5], &7u32.to_be_bytes());
+        assert_eq!(&rejection[5..9], &3u32.to_be_bytes());
+        let mut detail = &rejection[9..];
+        assert_eq!(take_string(&mut detail), b"Unknown channel type");
+        assert_eq!(take_string(&mut detail), b"en");
+        assert!(detail.is_empty());
+        assert!(matches!(
+            events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // A real rekey provides a response barrier: a second open failure must
+        // not appear before KEXINIT/NEWKEYS. Continue on this same connection.
+        send_packet(&mut relay, &relay_kex(b"none")).await;
+        let rekey = read_packet(&mut relay).await;
+        assert_eq!(rekey[0], 20, "duplicate channel rejection: {rekey:?}");
+        let mut names = &rekey[17..];
+        assert_eq!(take_string(&mut names), b"none");
+        assert_eq!(take_string(&mut names), b"none");
+        assert_eq!(read_packet(&mut relay).await, [21]);
+        send_packet(&mut relay, &[21]).await;
+
         // A peer must not inject callbacks for an unopened channel.
         let mut data = vec![94];
         data.extend_from_slice(&99u32.to_be_bytes());
@@ -110,6 +142,7 @@ async fn sdk_relay_none_handshake_custom_channel_and_data() {
         send_packet(&mut relay, &open).await;
         let confirmation = read_packet(&mut relay).await;
         assert_eq!(confirmation[0], 91);
+        assert_eq!(&confirmation[1..5], &7u32.to_be_bytes());
         let local = u32::from_be_bytes(confirmation[5..9].try_into().unwrap());
         let ChannelOp::Open(id) = events.recv().await.unwrap() else {
             panic!("unexpected event")
@@ -132,6 +165,9 @@ async fn sdk_relay_none_handshake_custom_channel_and_data() {
         close.extend_from_slice(&local.to_be_bytes());
         send_packet(&mut relay, &close).await;
         assert!(matches!(events.recv().await, Some(ChannelOp::Close(closed)) if closed == id));
+        let closed = read_packet(&mut relay).await;
+        assert_eq!(closed[0], 97);
+        assert_eq!(&closed[1..], &7u32.to_be_bytes());
         client
             .disconnect(russh::Disconnect::ByApplication, "done", "en")
             .await
@@ -208,10 +244,13 @@ fn compression_limit_and_streaming_round_trip() {
 }
 
 #[tokio::test]
-async fn sdk_server_rejects_unbounded_kex_name_lists() {
-    for names in [
-        vec![b'x'; 16 * 1024 + 1],
-        vec!["x"; 1026].join(",").into_bytes(),
+async fn sdk_server_kex_name_list_boundaries() {
+    for (names, accepted_entries) in [
+        (vec![b'x'; 16 * 1024], Some(1)),
+        (vec![b'x'; 16 * 1024 + 1], None),
+        (vec!["x"; 1024].join(",").into_bytes(), Some(1024)),
+        (vec!["x"; 1025].join(",").into_bytes(), None),
+        (vec!["x"; 1026].join(",").into_bytes(), None),
     ] {
         timeout(DEADLINE, async {
             let (io, mut peer) = duplex(64 * 1024);
@@ -228,16 +267,32 @@ async fn sdk_server_rejects_unbounded_kex_name_lists() {
             let mut kex = vec![20];
             kex.extend_from_slice(&[0; 16]);
             string(&mut kex, &names);
-            // A complete bounded transport packet whose first field is invalid.
+            // A complete bounded transport packet. Valid lists reach algorithm
+            // selection ("x" is unsupported); oversized lists fail decoding.
             for _ in 0..9 {
                 string(&mut kex, b"");
             }
             kex.extend_from_slice(&[0; 5]);
             send_packet(&mut peer, &kex).await;
-            assert!(matches!(
-                task.await.unwrap(),
-                Err(russh::Error::SshEncoding(_))
-            ));
+            match task.await.unwrap() {
+                Err(russh::Error::NoCommonAlgo { theirs, .. }) => {
+                    assert_eq!(
+                        accepted_entries,
+                        Some(theirs.len()),
+                        "{} bytes reached algorithm selection",
+                        names.len()
+                    );
+                }
+                Err(russh::Error::SshEncoding(_)) => {
+                    assert_eq!(
+                        accepted_entries,
+                        None,
+                        "{} bytes rejected by bounded decoder",
+                        names.len()
+                    );
+                }
+                _ => panic!("unexpected KEX result for {} bytes", names.len()),
+            }
         })
         .await
         .expect("name-list rejection timed out");

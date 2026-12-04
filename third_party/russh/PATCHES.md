@@ -8,14 +8,16 @@ The archive's `.cargo_vcs_info.json` identifies commit
 the published manifest redirects there. `LICENSE.txt` is Apache-2.0, fetched
 from that exact commit (Git blob `d645695673349e3947e8e5ae42332d0ac3164cd7`);
 the published crate archive omitted the license file itself.
+Original license SHA-256: `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30`.
 
 This contains the **actual 0.65.4 release**, not an older implementation renamed
 to bypass version-based auditing. All release sources, examples and tests are
 retained. The redundant crate-local Cargo.lock is omitted; the application's
 root lockfile controls its dependencies. `UPSTREAM-SHA256.json` records original
-release files. The normalized release Cargo.toml and Cargo.toml.orig are intact.
+release files, not the locally patched files; it is unchanged by local fixes.
+The normalized release Cargo.toml and Cargo.toml.orig are intact.
 
-Only `src/negotiation.rs` changes behavior. The Microsoft relay's outer SSH
+Three source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
 session runs inside authenticated TLS WebSocket transport and explicitly uses
 `kex=none`, `cipher=none`, `host-key=none`. Current ssh-key's Algorithm type cannot
 represent that last name. The compatibility extension treats **empty key and
@@ -28,13 +30,34 @@ upstream path. Never enable this mode outside an authenticated encrypted
 transport. The SDK inner server cannot opt in: it has RSA SHA-2 keys and
 ordinary KEX/cipher preferences.
 
-The modified file is rustfmt-formatted (including four existing test expressions).
+`src/client/encrypted.rs` rejects an unsupported server channel through
+`reply.reject(UnknownChannelType)`, consuming the reply handle. Previously it
+wrote a failure directly and then the unconsumed handle's Drop queued a second
+`AdministrativelyProhibited` failure for the same recipient. The default Drop
+rejection and supported custom-channel acceptance remain intact.
+
+`src/helpers.rs` checks `len() >= MAX_NAME_LIST_ENTRIES` before pushing a name.
+This enforces the declared 1,024-entry limit, correcting upstream's one-entry
+off-by-one. The 16 KiB byte limit and other parser protections are unchanged;
+this is not the old unbounded-allocation vulnerability recurring.
+
+The negotiation file is rustfmt-formatted (including four existing test expressions).
 `rustfmt.toml` keeps upstream spaces. SDK tests check the exact outgoing `none`
 names against a separately encoded relay fixture, reject a different host-key
 name, verify custom channel acceptance and bidirectional data, and exercise
 the encrypted inner server with both RSA SHA-2 hashes and all three compression
-choices. Packet framing, decompression, agent frame, CryptoVec and message
-parsers are the unmodified upstream security fixes.
+choices. The root default SDK suite also inspects a single unknown-channel wire
+rejection, then completes rekey and custom-channel data/close on that connection,
+and verifies 1,024 names reach algorithm selection while 1,025 fail decoding.
+Packet framing, decompression, agent frame and CryptoVec retain upstream fixes.
+The excluded russh crate's own tests are not part of the root default test gate.
+
+The initial local import appended one LF to `LICENSE.txt`; review follow-up
+restores the exact 11,358-byte origin file identified above, without changing
+Apache text. Three README whitespace findings are original upstream bytes and
+are retained. The former fourth finding (LICENSE EOF) was local, not upstream.
+Original release hashes remain in `UPSTREAM-SHA256.json`; local adapter diffs
+and final source/artifact hashes accompany the implementation handoff report.
 
 Maintenance: upstream a narrow none-key interoperability API or adopt its
 official equivalent when available, then remove this path patch. Keep the

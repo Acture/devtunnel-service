@@ -4,6 +4,10 @@
 //! reported through their `Display` text only. `Debug` output and request
 //! options must never be logged: they can carry the token.
 
+#[cfg(test)]
+#[path = "fake_management.rs"]
+mod fake_management;
+
 use std::error::Error as _;
 use std::future::Future;
 use std::pin::Pin;

@@ -42,14 +42,24 @@ pub(crate) enum Action {
 /// [`crate::remote::ANONYMOUS_RISK`] as a warning when `allow_anonymous` is
 /// enabled; `doctor` prints its line on stdout.
 pub(crate) async fn run(action: Action, config_path: &Path) -> Result<()> {
+	run_with_service(action, config_path, Service::new, &mut std::io::stdout()).await
+}
+
+/// The action entry with an injected management client and output sink. Tests
+/// change only the transport destination, retaining config, credentials and SDK.
+pub(crate) async fn run_with_service(
+	action: Action,
+	config_path: &Path,
+	service: impl FnOnce(&str, &crate::credentials::Secret) -> Result<Service>,
+	stdout: &mut impl Write,
+) -> Result<()> {
 	let config = Config::load(config_path)?;
 	if config.allow_anonymous && action != Action::Doctor {
 		warning(remote::ANONYMOUS_RISK);
 	}
 	let credentials = Cli::new(&config.binary, &config.tunnel_id);
 	let token = credentials.host_token().await?;
-	let service = Service::new(&config.tunnel_id, &token)?;
-	let mut stdout = std::io::stdout();
+	let service = service(&config.tunnel_id, &token)?;
 	match action {
 		Action::Doctor => writeln!(stdout, "{}", doctor(&config, &credentials, &service).await?)?,
 		Action::Renew => {

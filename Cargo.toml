@@ -23,6 +23,10 @@ tunnels = { path = "third_party/tunnels", features = ["connections", "vendored-o
 
 [dev-dependencies]
 tokio = { version = "1.47", features = ["test-util"] }
+# Exercise the real SDK HTTP client against a loopback TLS server. Both already
+# occur in the locked SDK graph; no alternate TLS backend or dependency update.
+openssl = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 
 [profile.release]
 lto = true

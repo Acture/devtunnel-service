@@ -656,6 +656,8 @@ name = "devtunnel-service"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "openssl",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

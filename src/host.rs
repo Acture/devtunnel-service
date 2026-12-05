@@ -28,6 +28,10 @@ pub(crate) const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// the unit after 30 s.
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
+// Process-wide signal tests must not terminate another test's real action entry.
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
 	Host,
@@ -42,14 +46,24 @@ pub(crate) enum Action {
 /// [`crate::remote::ANONYMOUS_RISK`] as a warning when `allow_anonymous` is
 /// enabled; `doctor` prints its line on stdout.
 pub(crate) async fn run(action: Action, config_path: &Path) -> Result<()> {
+	run_with_service(action, config_path, Service::new, &mut std::io::stdout()).await
+}
+
+/// The action entry with an injected management client and output sink. Tests
+/// change only the transport destination, retaining config, credentials and SDK.
+pub(crate) async fn run_with_service(
+	action: Action,
+	config_path: &Path,
+	service: impl FnOnce(&str, &crate::credentials::Secret) -> Result<Service>,
+	stdout: &mut impl Write,
+) -> Result<()> {
 	let config = Config::load(config_path)?;
 	if config.allow_anonymous && action != Action::Doctor {
 		warning(remote::ANONYMOUS_RISK);
 	}
 	let credentials = Cli::new(&config.binary, &config.tunnel_id);
 	let token = credentials.host_token().await?;
-	let service = Service::new(&config.tunnel_id, &token)?;
-	let mut stdout = std::io::stdout();
+	let service = service(&config.tunnel_id, &token)?;
 	match action {
 		Action::Doctor => writeln!(stdout, "{}", doctor(&config, &credentials, &service).await?)?,
 		Action::Renew => {
@@ -717,6 +731,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn sigterm_and_sigint_end_hosting() {
+		let _signals = SIGNAL_TEST_LOCK.lock().await;
 		for (flag, name) in [("-TERM", "SIGTERM"), ("-INT", "SIGINT")] {
 			let signal = shutdown_signal().unwrap();
 			let status = std::process::Command::new("kill")

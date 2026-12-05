@@ -8,6 +8,74 @@ const DEADLINE: Duration = Duration::from_secs(20);
 // Upstream accepts a 256 KiB channel payload plus SSH framing/padding.
 const PACKET_LIMIT: usize = 256 * 1024 + 33;
 
+async fn async_channel_read_case(include_empty: bool) {
+    timeout(DEADLINE, async {
+        let (client_io, mut relay) = duplex(1024 * 1024);
+        let connect = tokio::spawn(RelayTunnelHost::make_ssh_client(client_io));
+        relay.write_all(b"SSH-2.0-relay-fixture\r\n").await.unwrap();
+        read_id(&mut relay).await;
+        assert_eq!(read_packet(&mut relay).await[0], 20);
+        send_packet(&mut relay, &relay_kex(b"none")).await;
+        assert_eq!(read_packet(&mut relay).await, [21]);
+        send_packet(&mut relay, &[21]).await;
+        let (client, mut events) = connect.await.unwrap().unwrap();
+        let client = Arc::new(client);
+        let mut open = vec![90];
+        string(&mut open, b"client-ssh-session-stream");
+        open.extend_from_slice(&7u32.to_be_bytes());
+        open.extend_from_slice(&(1024 * 1024u32).to_be_bytes());
+        open.extend_from_slice(&32768u32.to_be_bytes());
+        send_packet(&mut relay, &open).await;
+        let confirmation = read_packet(&mut relay).await;
+        assert_eq!(confirmation[0], 91);
+        let local = u32::from_be_bytes(confirmation[5..9].try_into().unwrap());
+        let ChannelOp::Open(id) = events.recv().await.unwrap() else {
+            panic!("expected channel open")
+        };
+        let (mut stream, sender) = AsyncRWChannel::new(id, client.clone());
+        let payloads: &[&[u8]] = if include_empty {
+            &[b"", b"after-empty"]
+        } else {
+            &[b"after-empty"]
+        };
+        for payload in payloads {
+            let mut packet = vec![94];
+            packet.extend_from_slice(&local.to_be_bytes());
+            string(&mut packet, payload);
+            send_packet(&mut relay, &packet).await;
+            let ChannelOp::Data(_, data) = events.recv().await.unwrap() else {
+                panic!("expected data")
+            };
+            sender.send(data).unwrap();
+        }
+        let mut close = vec![97];
+        close.extend_from_slice(&local.to_be_bytes());
+        send_packet(&mut relay, &close).await;
+        assert!(matches!(events.recv().await, Some(ChannelOp::Close(_))));
+        drop(sender);
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"after-empty");
+        assert_eq!(read_packet(&mut relay).await[0], 97);
+        client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("AsyncRWChannel failed to finish");
+}
+
+#[tokio::test]
+async fn review_async_channel_empty_data_continues() {
+    async_channel_read_case(true).await;
+}
+
+#[tokio::test]
+async fn review_async_channel_close_is_normal_eof() {
+    async_channel_read_case(false).await;
+}
+
 async fn read_id(stream: &mut DuplexStream) {
     let mut id = Vec::new();
     loop {

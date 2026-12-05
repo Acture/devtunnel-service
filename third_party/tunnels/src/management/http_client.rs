@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use reqwest::{
     header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE},
@@ -46,6 +46,50 @@ const CLUSTER_SOURCE_HEADER_NAME: &str = "x-tunnel-cluster-source";
 const PKG_VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
 const API_VERSIONS: &[&str] = &["2023-09-27-preview"];
 
+fn flatten_regions(
+    response: TunnelListByRegionResponse,
+) -> HttpResult<(Vec<Tunnel>, Option<String>)> {
+    let mut tunnels = Vec::new();
+    for region in response.value {
+        if region.error.is_some() {
+            return Err(HttpError::RegionError(Box::new(region)));
+        }
+        tunnels.extend(region.value);
+    }
+    Ok((tunnels, response.next_link))
+}
+
+fn continuation_url(initial: &Url, current: &Url, link: &str) -> HttpResult<Url> {
+    let mut next = current
+        .join(link)
+        .map_err(|_| HttpError::InvalidContinuation("invalid URL"))?;
+    if next.origin() != initial.origin()
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err(HttpError::InvalidContinuation(
+            "URL must use the original origin without userinfo or fragment",
+        ));
+    }
+    // Preserve caller filters, API version, global routing and the requested
+    // limit exactly once even if the continuation only supplies a cursor.
+    let original: Vec<_> = initial
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let continuation: Vec<_> = next
+        .query_pairs()
+        .filter(|(key, _)| !original.iter().any(|(initial_key, _)| key == initial_key))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    next.set_query(None);
+    next.query_pairs_mut()
+        .extend_pairs(original)
+        .extend_pairs(continuation);
+    Ok(next)
+}
+
 impl TunnelManagementClient {
     /// Returns a builder that creates a new client, starting with the current
     /// client's options.
@@ -69,9 +113,8 @@ impl TunnelManagementClient {
         url.query_pairs_mut().append_pair("global", "true");
 
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
-        let response: TunnelListByRegionResponse =
-            self.execute_json("list_all_tunnels", request).await?;
-        Ok(response.value.into_iter().flat_map(|v| v.value).collect())
+        self.list_pages("list_all_tunnels", request, flatten_regions)
+            .await
     }
 
     /// Lists tunnels owned by the user in a specific cluster.
@@ -82,9 +125,8 @@ impl TunnelManagementClient {
     ) -> HttpResult<Vec<Tunnel>> {
         let url = self.build_uri(Some(cluster_id), TUNNELS_API_PATH);
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
-        let response: TunnelListByRegionResponse =
-            self.execute_json("list_cluster_tunnels", request).await?;
-        Ok(response.value.into_iter().flat_map(|v| v.value).collect())
+        self.list_pages("list_cluster_tunnels", request, flatten_regions)
+            .await
     }
 
     /// Looks up a tunnel by ID or name.
@@ -184,7 +226,8 @@ impl TunnelManagementClient {
         tunnel: &Tunnel,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Tunnel> {
-        let url = self.build_tunnel_uri(&tunnel.try_into().unwrap(), None);
+        let locator = tunnel.try_into().map_err(HttpError::InvalidArgument)?;
+        let url = self.build_tunnel_uri(&locator, None);
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
         json_body(&mut request, tunnel);
         self.execute_json("update_tunnel", request).await
@@ -215,7 +258,11 @@ impl TunnelManagementClient {
             Some(&format!(
                 "{}/{}",
                 ENDPOINTS_API_SUB_PATH,
-                endpoint.id.as_deref().unwrap()
+                endpoint
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(HttpError::InvalidArgument("endpoint ID is required"))?
             )),
         );
         url.query_pairs_mut()
@@ -237,7 +284,11 @@ impl TunnelManagementClient {
             Some(&format!(
                 "{}/{}",
                 ENDPOINTS_API_SUB_PATH,
-                endpoint.id.as_deref().unwrap()
+                endpoint
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(HttpError::InvalidArgument("endpoint ID is required"))?
             )),
         );
         url.query_pairs_mut()
@@ -273,9 +324,52 @@ impl TunnelManagementClient {
     ) -> HttpResult<Vec<TunnelPort>> {
         let url = self.build_tunnel_uri(locator, Some(PORTS_API_SUB_PATH));
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
-        self.execute_json("list_tunnel_ports", request)
-            .await
-            .map(|r: TunnelPortListResponse| r.value)
+        self.list_pages(
+            "list_tunnel_ports",
+            request,
+            |page: TunnelPortListResponse| Ok((page.value, page.next_link)),
+        )
+        .await
+    }
+
+    /// Continuations reuse the original GET headers and options. Only the same
+    /// origin is trusted to receive them, including when a custom service is used.
+    async fn list_pages<P, T>(
+        &self,
+        feature: &'static str,
+        template: Request,
+        unpack: impl Fn(P) -> HttpResult<(Vec<T>, Option<String>)>,
+    ) -> HttpResult<Vec<T>>
+    where
+        P: DeserializeOwned,
+    {
+        let mut url = template.url().clone();
+        let mut seen = HashSet::new();
+        let mut values = Vec::new();
+        loop {
+            // Query order is immaterial for cycle detection.
+            let mut pairs: Vec<_> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            pairs.sort();
+            let mut canonical = url.clone();
+            canonical.set_query(None);
+            canonical.query_pairs_mut().extend_pairs(&pairs);
+            if !seen.insert(canonical) {
+                return Err(HttpError::InvalidContinuation("pagination cycle"));
+            }
+            let mut request = template.try_clone().ok_or(HttpError::InvalidContinuation(
+                "GET request cannot be cloned",
+            ))?;
+            *request.url_mut() = url.clone();
+            let (page, next) = unpack(self.execute_json(feature, request).await?)?;
+            values.extend(page);
+            let Some(next) = next else {
+                return Ok(values);
+            };
+            url = continuation_url(template.url(), &url, &next)?;
+        }
     }
 
     /// Gets info about a specific tunnel port.
@@ -498,7 +592,7 @@ impl TunnelManagementClient {
             url,
             NO_REQUEST_OPTIONS,
             authorization,
-        );
+        )?;
         self.execute_json("get_cluster_recommendations", request)
             .await
     }
@@ -569,7 +663,7 @@ impl TunnelManagementClient {
             Some(authorization) => authorization.clone(),
             None => self.authorization.get_authorization().await?,
         };
-        Ok(self.make_tunnel_request_with_authorization(method, url, tunnel_opts, &authorization))
+        self.make_tunnel_request_with_authorization(method, url, tunnel_opts, &authorization)
     }
 
     fn make_tunnel_request_with_authorization(
@@ -578,13 +672,16 @@ impl TunnelManagementClient {
         mut url: Url,
         tunnel_opts: &TunnelRequestOptions,
         authorization: &Authorization,
-    ) -> Request {
+    ) -> HttpResult<Request> {
         add_query(&mut url, tunnel_opts, &self.api_version);
         let mut request = self.make_request(method, url);
 
         let headers = request.headers_mut();
         if let Some(a) = authorization.as_header() {
-            headers.insert(AUTHORIZATION, HeaderValue::from_str(&a).unwrap());
+            let value = HeaderValue::from_str(&a).map_err(|_| {
+                HttpError::AuthorizationError("token is not a valid HTTP header value".into())
+            })?;
+            headers.insert(AUTHORIZATION, value);
         } else {
             headers.remove(AUTHORIZATION);
         }
@@ -593,7 +690,7 @@ impl TunnelManagementClient {
             headers.append(name, value.to_owned());
         }
 
-        request
+        Ok(request)
     }
 
     /// Makes a basic request that communicates with the service.
@@ -977,6 +1074,7 @@ mod test_end_to_end {
 
 #[cfg(test)]
 mod tests {
+    include!("review_tests.rs");
     use std::{
         net::SocketAddr,
         sync::{Arc, Mutex},

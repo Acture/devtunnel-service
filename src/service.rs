@@ -183,6 +183,11 @@ fn read_error(error: &HttpError) -> Error {
 		HttpError::AuthorizationError(message) => Error::runtime(format!(
 			"Cannot authorize the tunnel service request: {message}"
 		)),
+		HttpError::InvalidArgument(message) => Error::value(*message),
+		HttpError::InvalidContinuation(_) | HttpError::RegionError(_) => Error::runtime(format!(
+			"Cannot read the tunnel service response: {}",
+			sdk_text(error)
+		)),
 	}
 }
 

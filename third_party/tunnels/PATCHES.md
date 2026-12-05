@@ -61,6 +61,39 @@ Local changes for OSS-330:
 - `contracts/tunnel_port.rs`: remove trailing comment whitespace for rustfmt.
 - `rustfmt.toml`: preserve upstream spaces independently of application tabs.
 
+Ready-review follow-up (December 2026):
+
+- `relay_tunnel_host.rs`: remove incoming channel senders on peer EOF/close,
+  preserving queued data and the reply half after EOF; close automatic TCP
+  forwarding channels when their task exits. Recheck port insertion atomically
+  after management completes so concurrent callers cannot replace a receiver;
+  failed/cancelled requests publish no local registration. A shutdown signal
+  makes dropping a relay handle disconnect its session. Explicit async close
+  retains its disconnect error and cancellation semantics.
+- The host's initial watch receiver intentionally remains unseen. Tokio 1.53.3
+  clones that receiver's seen version; add-before-connect ports already reach
+  the production server. A loopback-management/SSH regression records this
+  behavior; no speculative initial-snapshot rewrite was applied.
+- SDK channel readers and WebSocket readers skip empty payloads by polling
+  their source again, register the next wake, and complete zero-capacity reads
+  without consuming data. Normal closed channel queues produce EOF; transport
+  and write failures remain errors. WebSocket Host uses the full URL authority,
+  including non-default ports and IPv6 brackets.
+- Management lists follow same-origin continuations while retaining the
+  initial request's authentication, headers, filters and API version. URLs with
+  changed origins, userinfo, fragments or pagination cycles fail before sending
+  the next request. Regional failures return their original region/error data
+  rather than a silently partial success. Missing locator/endpoint IDs and
+  invalid authorization header values return errors instead of panicking.
+  `HttpError` adds `InvalidArgument`, `InvalidContinuation` and boxed
+  `RegionError` variants; exhaustive external matches must be updated. Existing
+  HTTP status/body/request-ID and reqwest source variants are unchanged, and
+  malformed tokens use the existing `AuthorizationError` without echoing them.
+- Local regression files exercise real HTTP/IPv4+IPv6 WebSocket handshakes,
+  production relay connect/drop/close, encrypted channel EOF and forwarding,
+  registration concurrency, reader wakeups and pagination errors. They use
+  fixture credentials and loopback/in-memory transports only.
+
 Maintenance: diff this directory against the exact official commit above before
 refreshing it. Prefer an official SDK release supporting maintained russh when
 available; rerun the local protocol tests and the native architecture CI before

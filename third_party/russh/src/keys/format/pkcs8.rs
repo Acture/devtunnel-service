@@ -34,7 +34,7 @@ pub fn decode_pkcs8(
     }
 
     // SEC1 key with full domain parameters (not a named curve OID)
-    if let Ok(kp) = explicit_curve_params::decode_sec1_with_full_domain_params(ciphertext) {
+    if let Ok(kp) = explicit_curve_params::decode_sec1_with_full_domain_params(doc.as_bytes()) {
         return Ok(PrivateKey::new(KeypairData::Ecdsa(kp), "")?);
     }
 

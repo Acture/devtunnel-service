@@ -188,6 +188,7 @@ impl RelayTunnelHost {
             .map_err(TunnelError::TunnelRelayDisconnected)?;
         let client_session = Arc::new(client_session);
         let client_session_ret = client_session.clone();
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
 
         log::debug!("established host relay primary session");
 
@@ -196,44 +197,60 @@ impl RelayTunnelHost {
         let host_keypair = self.host_keypair.clone();
         let join = tokio::spawn(async move {
             let mut server = RelayTunnelHost::make_ssh_server(host_keypair.clone());
-            loop {
+            let mut sessions = tokio::task::JoinSet::new();
+            let requested = loop {
                 tokio::select! {
-                    Some(op) = rx.recv() => match op {
-                        ChannelOp::Open(id) => {
+                    shutdown = &mut shutdown_rx => break Some(shutdown.unwrap_or(true)),
+                    _ = sessions.join_next(), if !sessions.is_empty() => {},
+                    op = rx.recv() => match op {
+                        Some(ChannelOp::Open(id)) => {
                             let (rw, sender) = AsyncRWChannel::new(id, client_session.clone());
-                            server.run_stream(rw, ports_rx.clone());
-                            // do we need to store the JoinHandle for any reason?
+                            let session = server.run_stream(rw, ports_rx.clone());
+                            sessions.spawn(session);
                             channels.insert(id, sender);
                             log::info!("Opened new client on channel {}", id);
                         },
-                        ChannelOp::Close(id) => {
+                        Some(ChannelOp::Close(id)) => {
                             channels.remove(&id);
                         },
-                        ChannelOp::Data(id, data) => {
+                        Some(ChannelOp::Data(id, data)) => {
                             if let Some(ch) = channels.get(&id) {
                                 if ch.send(data).is_err() { // rx was dropped
                                     channels.remove(&id);
                                 }
                             }
                         },
+                        None => break None,
                     },
-                    else => break,
                 }
-            }
+            };
 
-            client_session
-                .disconnect(russh::Disconnect::ByApplication, "going away", "en")
-                .await
-                .ok();
+            // Explicit close already queued its disconnect. Drop requests one
+            // here, including cancellation while close was still waiting to send.
+            let result = if requested == Some(false) {
+                Ok(())
+            } else {
+                client_session
+                    .disconnect(russh::Disconnect::ByApplication, "going away", "en")
+                    .await
+            };
+            // EOF the nested SSH streams and wait for their server tasks too.
+            channels.clear();
+            while sessions.join_next().await.is_some() {}
 
             log::debug!("disconnected primary session after EOF");
 
-            Ok(())
+            if requested == Some(true) {
+                result
+            } else {
+                Ok(())
+            }
         });
 
         Ok(RelayHandle {
             endpoint,
             join,
+            shutdown: Some(shutdown),
             session: client_session_ret,
         })
     }
@@ -289,9 +306,17 @@ impl RelayTunnelHost {
         }
 
         let (tx, rx) = mpsc::unbounded_channel();
-        self.ports_tx.send_modify(|v| {
-            v.insert(n, tx);
+        let inserted = self.ports_tx.send_if_modified(|v| {
+            if let std::collections::hash_map::Entry::Vacant(entry) = v.entry(n) {
+                entry.insert(tx);
+                true
+            } else {
+                false
+            }
         });
+        if !inserted {
+            return Err(TunnelError::PortAlreadyExists(n));
+        }
 
         Ok(rx)
     }
@@ -615,14 +640,20 @@ impl AsyncRead for ForwardedPortReader {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if let Some((v, s)) = self.readbuf.take_data() {
             return self.readbuf.put_data(buf, v, s);
         }
 
-        match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(msg)) => self.readbuf.put_data(buf, msg, 0),
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::other("EOF"))),
-            Poll::Pending => Poll::Pending,
+        loop {
+            match self.receiver.poll_recv(cx) {
+                Poll::Ready(Some(msg)) if msg.is_empty() => continue,
+                Poll::Ready(Some(msg)) => return self.readbuf.put_data(buf, msg, 0),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
@@ -806,6 +837,7 @@ async fn forward_port_to_tcp(port: u16, mut rx: mpsc::UnboundedReceiver<Forwarde
                     }
                 }
             }
+            conn.close().await;
         });
     }
 }
@@ -851,6 +883,26 @@ impl ServerHandle {
 
 impl russh::server::Handler for ServerHandle {
     type Error = russh::Error;
+
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        // Drop only the incoming sender: buffered data drains before EOF and
+        // the caller may still send a response on the other half.
+        self.channel_senders.remove(&channel);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channel_senders.remove(&channel);
+        Ok(())
+    }
 
     async fn auth_succeeded(
         &mut self,
@@ -1118,20 +1170,27 @@ impl AsyncRead for AsyncRWChannel {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if let Some((v, s)) = self.readbuf.take_data() {
             return self.readbuf.put_data(buf, v, s);
         }
 
-        match self.incoming.poll_recv(cx) {
-            Poll::Ready(Some(msg)) => self.readbuf.put_data(buf, msg, 0),
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::other("EOF"))),
-            Poll::Pending => Poll::Pending,
+        loop {
+            match self.incoming.poll_recv(cx) {
+                Poll::Ready(Some(msg)) if msg.is_empty() => continue,
+                Poll::Ready(Some(msg)) => return self.readbuf.put_data(buf, msg, 0),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
 
 pub struct RelayHandle {
     endpoint: TunnelEndpoint,
+    shutdown: Option<oneshot::Sender<bool>>,
     session: Arc<russh::client::Handle<Client>>,
     join: JoinHandle<Result<(), russh::Error>>,
 }
@@ -1143,13 +1202,26 @@ impl RelayHandle {
     }
 
     /// Closes the tunnel and waits for all associated tasks to end.
-    pub async fn close(self) -> Result<(), TunnelError> {
+    pub async fn close(mut self) -> Result<(), TunnelError> {
         let result = self
             .session
             .disconnect(russh::Disconnect::ByApplication, "disconnect", "en")
             .await;
-        self.join.await.ok();
+        self.request_shutdown(false);
+        (&mut self.join).await.ok();
         result.map_err(TunnelError::TunnelRelayDisconnected)
+    }
+
+    fn request_shutdown(&mut self, disconnect: bool) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(disconnect);
+        }
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        self.request_shutdown(true);
     }
 }
 
@@ -1170,6 +1242,10 @@ impl std::future::Future for RelayHandle {
 #[cfg(test)]
 #[path = "security_tests.rs"]
 mod security_tests;
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

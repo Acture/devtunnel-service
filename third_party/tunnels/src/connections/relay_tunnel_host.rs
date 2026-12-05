@@ -48,6 +48,10 @@ type PortMap = HashMap<u32, mpsc::UnboundedSender<ForwardedPortConnection>>;
 // large responses continue making progress.
 const CHANNEL_WRITE_CHUNK_SIZE: usize = 32 * 1024;
 
+// Shutdown-only budget for disconnect enqueue and transport drain together.
+// An unresponsive transport is cancelled after this window, then joined.
+const RELAY_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
 /// The RelayTunnelHost can host connections via the tunneling service. After
 /// creating it, you will generally want to run `connect()` to create a new
 /// a new connection.
@@ -63,6 +67,8 @@ pub struct RelayTunnelHost {
     ports_rx: watch::Receiver<PortMap>,
     mgmt: TunnelManagementClient,
     host_keypair: PrivateKey,
+    #[cfg(test)]
+    shutdown_probe: Option<Arc<lifecycle_tests::OuterWriteProbe>>,
 }
 
 /// Hello friend. You're probably here because you want to change how tunnel
@@ -150,6 +156,8 @@ impl RelayTunnelHost {
             ports_rx,
             mgmt,
             host_keypair: generate_host_key(),
+            #[cfg(test)]
+            shutdown_probe: None,
         }
     }
 
@@ -182,6 +190,9 @@ impl RelayTunnelHost {
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(10),
         });
+
+        #[cfg(test)]
+        let cnx = lifecycle_tests::OuterWriteGate(cnx, self.shutdown_probe.clone());
 
         let (client_session, mut rx) = RelayTunnelHost::make_ssh_client(cnx)
             .await
@@ -233,27 +244,13 @@ impl RelayTunnelHost {
             while let Some(result) = sessions.join_next().await {
                 log_session_result(Some(result));
             }
-            let result = if requested {
-                client_session
-                    .disconnect(russh::Disconnect::ByApplication, "going away", "en")
-                    .await
-            } else {
-                Ok(())
-            };
             // All AsyncRWChannel owners have now ended. Wait for the actual
             // outer SSH task as well, rather than merely queuing disconnect.
-            match Arc::try_unwrap(client_session) {
-                Ok(session) => {
-                    if let Err(error) = session.await {
-                        log::debug!("primary session ended: {error}");
-                    }
-                }
+            let session = match Arc::try_unwrap(client_session) {
+                Ok(session) => session,
                 Err(_) => unreachable!("nested session retained after join"),
-            }
-
-            log::debug!("disconnected primary session after EOF");
-
-            result
+            };
+            shutdown_outer_session(session, requested).await
         });
 
         Ok(RelayHandle {
@@ -706,6 +703,39 @@ impl AsyncWrite for ForwardedPortRW {
 #[derive(Clone)]
 struct Server {
     config: Arc<russh::server::Config>,
+}
+
+async fn shutdown_outer_session(
+    mut session: russh::client::Handle<Client>,
+    requested: bool,
+) -> Result<(), russh::Error> {
+    let graceful = async {
+        let result = if requested {
+            session
+                .disconnect(russh::Disconnect::ByApplication, "going away", "en")
+                .await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = (&mut session).await {
+            log::debug!("primary session ended: {error}");
+        }
+        result
+    };
+    match tokio::time::timeout(RELAY_SHUTDOWN_GRACE, graceful).await {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!("relay shutdown exceeded grace period; cancelling actual primary session");
+            session.abort();
+            // Abort cancels inside the real task, including a Pending write.
+            // Joining here waits for that task's transport/handler to drop.
+            let _ = (&mut session).await;
+            Err(russh::Error::IO(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay graceful shutdown timed out; primary session cancelled",
+            )))
+        }
+    }
 }
 
 fn log_session_result(result: Option<Result<Result<(), russh::Error>, tokio::task::JoinError>>) {
@@ -1298,7 +1328,10 @@ impl RelayHandle {
         &self.endpoint
     }
 
-    /// Closes the tunnel and waits for all associated tasks to end.
+    /// Closes the tunnel and waits for its SSH tasks to end. After cancelling
+    /// nested sessions, disconnect enqueue and outer transport drain share a
+    /// one-second grace period. A blocked outer task is cancelled and joined,
+    /// returning a TimedOut I/O error rather than graceful success.
     pub async fn close(mut self) -> Result<(), TunnelError> {
         self.request_shutdown();
         match (&mut self.join).await {

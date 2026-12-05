@@ -418,36 +418,13 @@ async fn review_cancelled_and_failed_registration_leave_port_available() {
     }).await.unwrap();
 }
 
-#[derive(Clone)]
-struct LifecyclePhases {
-    start: std::time::Instant,
-    events: Arc<std::sync::Mutex<Vec<(&'static str, Duration)>>>,
-}
-impl LifecyclePhases {
-    fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-            events: Default::default(),
-        }
-    }
-    fn record(&self, phase: &'static str) {
-        self.events
-            .lock()
-            .unwrap()
-            .push((phase, self.start.elapsed()));
-    }
-}
-
 #[tokio::test]
 async fn review_relay_drop_and_explicit_close_disconnect_production_connect() {
     for mode in 0..4 {
         timeout(DEADLINE, async {
-            let phases = LifecyclePhases::new();
-            phases.record("case-start");
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let mgmt = management(address);
-            let peer_phases = phases.clone();
             let relay = tokio::spawn(async move {
                 let (mut http, _) = listener.accept().await.unwrap();
                 read_http(&mut http).await;
@@ -456,7 +433,6 @@ async fn review_relay_drop_and_explicit_close_disconnect_production_connect() {
                 drop(http);
                 let (socket, _) = listener.accept().await.unwrap();
                 let websocket = tokio_tungstenite::accept_hdr_async(socket, RelayProtocol).await.unwrap();
-                peer_phases.record("websocket-accepted");
                 let rw = AsyncRWWebSocket::new(super::super::ws::AsyncRWWebSocketOptions { websocket, ping_interval: Duration::from_secs(60), ping_timeout: Duration::from_secs(10) });
                 let config = russh::server::Config {
                     preferred: russh::Preferred {
@@ -468,19 +444,14 @@ async fn review_relay_drop_and_explicit_close_disconnect_production_connect() {
                     ..Default::default()
                 };
                 let session = russh::server::run_stream(Arc::new(config), rw, ServerHandle::new()).await.unwrap();
-                peer_phases.record("server-session-spawned");
                 if mode == 3 {
                     session.handle().disconnect(russh::Disconnect::ByApplication, "peer done".into(), "en".into()).await.unwrap();
                 }
-                let result = session.await;
-                peer_phases.record("server-session-ended");
-                result
+                session.await
             });
             let mut host = RelayTunnelHost::new(TunnelLocator::Name("fixture".into()), mgmt);
             host.proxy = None;
             let handle = host.connect("fixture-only").await.unwrap();
-            phases.record("host-connect-returned");
-            phases.record("teardown-requested");
             match mode {
                 0 => drop(handle),
                 1 => handle.close().await.unwrap(),
@@ -491,21 +462,11 @@ async fn review_relay_drop_and_explicit_close_disconnect_production_connect() {
                 }
                 _ => handle.await.unwrap(),
             }
-            phases.record("host-teardown-returned");
-            let already_finished = relay.is_finished();
-            let result = relay.await.unwrap();
-            phases.record("peer-join-returned");
-            let category = match &result {
-                Ok(()) => "ok",
-                Err(russh::Error::IO(e)) if e.kind() == io::ErrorKind::ConnectionReset => "connection-reset",
-                Err(russh::Error::IO(_)) => "other-io-error",
-                Err(russh::Error::Disconnect) => "disconnect",
-                Err(_) => "other-error",
-            };
-            eprintln!("lifecycle mode={mode}, peer_done_at_host_return={already_finished}, outcome={category}, stages={:?}", phases.events.lock().unwrap());
-            assert!(result.is_ok(), "relay teardown mode={mode}: {category}");
+            relay.await.unwrap().unwrap();
         }).await.expect("relay remained connected after handle teardown");
     }
 }
 
 include!("shutdown_review_tests.rs");
+
+include!("outer_shutdown_tests.rs");

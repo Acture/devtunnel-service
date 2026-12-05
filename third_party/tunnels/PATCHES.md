@@ -148,10 +148,34 @@ Independent-review follow-up (R1–R5):
   local candidate for independent review.
 - Tests use actual bounded-send arrival, normal/reverse half-close, actual TCP
   errors, outgoing URI assertions, same-origin chains and zero cross-origin
-  connections. The four-mode lifecycle test retains its success assertions and
-  records only application stages, times, completion state and error categories.
+  connections. The four-mode lifecycle test retains its original unprinted
+  success assertions. The bounded gate tests record only application stages,
+  times, completion state and error categories.
   Historical ConnectionReset diagnostics and their remaining attribution limits
   belong to the implementation report; a green run alone is not a root-cause proof.
+
+7675 independent-review follow-up:
+
+- Once nested sessions are cancelled and joined, outer disconnect enqueue and
+  transport drain share a one-second shutdown grace period. A blocked outer
+  session is explicitly aborted inside the real russh task and then joined;
+  a timed-out wait does not merely discard its Handle or supervisor. Explicit
+  close returns `TunnelRelayDisconnected` containing an I/O `TimedOut` error
+  after this forced cleanup, and the supervisor logs the forced termination
+  even for Drop or a cancelled close. Healthy disconnects retain their normal
+  result and drain opportunity. Normal connection inactivity policy is unchanged.
+  The bound concerns asynchronous Pending I/O, not arbitrary synchronous code
+  that blocks the executor. Tests use an actual HTTP/WS/SSH Pending-write gate,
+  the real full client control queue, and original unprinted four-mode success
+  assertions. The gate is not TCP send-buffer exhaustion or a diagnosis of the
+  historical ConnectionReset.
+- All three list entrypoints now check pagination transport capability before
+  request construction or invoking the asynchronous AuthorizationProvider. The
+  helper retains the same defensive check. Opaque clients return the existing
+  InvalidArgument even if the provider would perform I/O, fail, or never resolve;
+  tests assert zero provider calls and zero loopback connections. Default and
+  client_builder clients still use their configured provider normally. The
+  accepted opaque-client compatibility boundary and migration above are unchanged.
 
 Maintenance: diff this directory against the exact official commit above before
 refreshing it. Prefer an official SDK release supporting maintained russh when

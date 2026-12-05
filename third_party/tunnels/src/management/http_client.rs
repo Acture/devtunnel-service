@@ -140,6 +140,7 @@ impl TunnelManagementClient {
         &self,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<Tunnel>> {
+        self.require_pagination_client()?;
         let mut url = self.build_uri(None, TUNNELS_API_PATH);
         url.query_pairs_mut().append_pair("global", "true");
 
@@ -154,6 +155,7 @@ impl TunnelManagementClient {
         cluster_id: &str,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<Tunnel>> {
+        self.require_pagination_client()?;
         let url = self.build_uri(Some(cluster_id), TUNNELS_API_PATH);
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.list_pages("list_cluster_tunnels", request, flatten_regions)
@@ -353,6 +355,7 @@ impl TunnelManagementClient {
         locator: &TunnelLocator,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<TunnelPort>> {
+        self.require_pagination_client()?;
         let url = self.build_tunnel_uri(locator, Some(PORTS_API_SUB_PATH));
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.list_pages(
@@ -361,6 +364,14 @@ impl TunnelManagementClient {
             |page: TunnelPortListResponse| Ok((page.value, page.next_link)),
         )
         .await
+    }
+
+    // This check must precede request construction: an authorization provider
+    // can perform I/O, fail or wait indefinitely before the management request.
+    fn require_pagination_client(&self) -> HttpResult<&Client> {
+        self.pagination_client.as_ref().ok_or(HttpError::InvalidArgument(
+            "list APIs require a redirect-controlled client; configure client_builder instead of client",
+        ))
     }
 
     /// Continuations reuse the original GET headers and options. Only the same
@@ -374,9 +385,7 @@ impl TunnelManagementClient {
     where
         P: DeserializeOwned,
     {
-        let client = self.pagination_client.as_ref().ok_or(HttpError::InvalidArgument(
-                "list APIs require a redirect-controlled client; configure client_builder instead of client",
-            ))?;
+        let client = self.require_pagination_client()?;
         let mut url = template.url().clone();
         let mut seen = HashSet::new();
         let mut values = Vec::new();

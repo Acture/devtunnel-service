@@ -1,5 +1,6 @@
 // Local regressions for the public management methods (no cloud credentials).
 include!("pagination_review_tests.rs");
+include!("preflight_review_tests.rs");
 async fn list_continuation_case(kind: u8) {
     let page = |id: u16, next: &str| {
         let value = if kind == 2 {

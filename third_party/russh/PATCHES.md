@@ -17,7 +17,7 @@ root lockfile controls its dependencies. `UPSTREAM-SHA256.json` records original
 release files, not the locally patched files; it is unchanged by local fixes.
 The normalized release Cargo.toml and Cargo.toml.orig are intact.
 
-Six source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
+Seven source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
 session runs inside authenticated TLS WebSocket transport and explicitly uses
 `kex=none`, `cipher=none`, `host-key=none`. Current ssh-key's Algorithm type cannot
 represent that last name. The compatibility extension treats **empty key and
@@ -72,6 +72,17 @@ application; ordinary EOF/drain and dropping RunningSession without requesting
 abort keep their existing behavior. The SDK uses this operation when the outer
 relay channel/session is gone, rather than aborting an await-wrapper and leaving
 the real session running. No runtime crate or dependency is replaced.
+
+The outer-session follow-up adds `client::Handle::abort()` in
+`src/client/mod.rs`. Its oneshot is selected inside the actual client task,
+outside `Session::run`, so it also cancels blocked transport writes, shutdown
+or handler callbacks. The caller must await Handle after abort to wait for the
+transport and task to finish. Explicit cancellation returns an Interrupted I/O
+error, skips graceful disconnect callbacks and may discard queued data;
+repeated abort calls are harmless. Without explicit abort, dropping Handle or
+cancelling connection setup retains upstream behavior. No global inactivity
+timeout is changed. Real-session tests distinguish Drop-only from explicit
+abort while a write is confirmed Pending.
 
 The initial local import appended one LF to `LICENSE.txt`; review follow-up
 restores the exact 11,358-byte origin file identified above, without changing

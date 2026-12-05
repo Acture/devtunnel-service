@@ -318,6 +318,7 @@ pub struct Handle<H: Handler> {
     sender: Sender<Msg>,
     receiver: UnboundedReceiver<Reply>,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
+    abort: Option<oneshot::Sender<()>>,
     channel_buffer_size: usize,
     agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
 }
@@ -329,6 +330,17 @@ impl<H: Handler> Drop for Handle<H> {
 }
 
 impl<H: Handler> Handle<H> {
+    /// Cancel the actual session task, including blocked transport I/O or a
+    /// handler callback. Await this handle afterwards to wait for cleanup.
+    /// This skips graceful disconnect and may discard queued data; the task
+    /// returns an Interrupted I/O error. Dropping a handle without calling
+    /// abort retains the existing lifecycle. Repeated calls are harmless.
+    pub fn abort(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            let _ = abort.send(());
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
@@ -1259,7 +1271,15 @@ where
     );
     session.begin_rekey()?;
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
-    let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
+    let (abort, aborted) = oneshot::channel();
+    let join = russh_util::runtime::spawn(async move {
+        tokio::select! {
+            result = session.run(stream, handler, Some(kex_done_signal)) => result,
+            Ok(()) = aborted => Err(crate::Error::IO(std::io::Error::new(
+                std::io::ErrorKind::Interrupted, "SSH client session aborted",
+            )).into()),
+        }
+    });
 
     let agent_session_binding = match kex_done_signal_rx.await {
         Ok(binding) => binding,
@@ -1276,6 +1296,7 @@ where
         sender: handle_sender,
         receiver: handle_receiver,
         join,
+        abort: Some(abort),
         channel_buffer_size,
         agent_session_binding,
     })
@@ -2316,12 +2337,20 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(session
-            .process_packet(&mut TestHandler, &packet)
-            .await
-            .is_err());
+        assert!(
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            session.common.encrypted.as_ref().unwrap().received_extensions.len(),
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .received_extensions
+                .len(),
             2
         );
     }
@@ -2407,10 +2436,16 @@ mod tests {
     #[test]
     fn limit_triggered_rekey_waits_for_authentication() {
         let (mut session, _sender, _replies) = keyboard_interactive_session();
-        allow_rekey(&mut session, crate::Limits::new(0, 0, Duration::from_secs(3600)));
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
 
         session.flush().unwrap();
-        assert!(!session.kex.active(), "write limit hit before authentication");
+        assert!(
+            !session.kex.active(),
+            "write limit hit before authentication"
+        );
         assert_eq!(session.rekey_time_remaining(), None);
 
         session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;

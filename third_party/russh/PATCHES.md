@@ -17,7 +17,7 @@ root lockfile controls its dependencies. `UPSTREAM-SHA256.json` records original
 release files, not the locally patched files; it is unchanged by local fixes.
 The normalized release Cargo.toml and Cargo.toml.orig are intact.
 
-Three source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
+Seven source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
 session runs inside authenticated TLS WebSocket transport and explicitly uses
 `kex=none`, `cipher=none`, `host-key=none`. Current ssh-key's Algorithm type cannot
 represent that last name. The compatibility extension treats **empty key and
@@ -51,6 +51,38 @@ rejection, then completes rekey and custom-channel data/close on that connection
 and verifies 1,024 names reach algorithm selection while 1,025 fail decoding.
 Packet framing, decompression, agent frame and CryptoVec retain upstream fixes.
 The excluded russh crate's own tests are not part of the root default test gate.
+
+Ready-review follow-up: `src/channels/io/rx.rs` skips empty ordinary/extended
+data and other non-data messages by continuing to poll the Tokio receiver,
+instead of returning a false EOF. Zero-capacity reads complete immediately.
+The receiver supplies cooperative scheduling and the pending-read wakeup.
+`src/keys/format/pkcs8.rs` passes the decrypted `SecretDocument` to the existing
+explicit-curve SEC1 fallback. This fixes encrypted envelopes containing the
+already-supported explicit SEC1 document; it does not add support for other
+explicit PKCS#8 algorithm-parameter formats. Reader unit regressions and
+P-256/P-521 encrypted SEC1 cases (including wrong passwords) accompany these
+changes. Upstream source manifests, versions and licenses remain unchanged.
+
+Independent-review follow-up: `src/server/mod.rs` adds the explicit
+`RunningSession::abort()` cancellation operation. Its signal is selected inside
+the actual spawned session task, so cancellation drops a blocked handler and
+its transport; awaiting RunningSession then waits for that cleanup. This is an
+additive public API. Cancellation can discard data not yet delivered to the
+application; ordinary EOF/drain and dropping RunningSession without requesting
+abort keep their existing behavior. The SDK uses this operation when the outer
+relay channel/session is gone, rather than aborting an await-wrapper and leaving
+the real session running. No runtime crate or dependency is replaced.
+
+The outer-session follow-up adds `client::Handle::abort()` in
+`src/client/mod.rs`. Its oneshot is selected inside the actual client task,
+outside `Session::run`, so it also cancels blocked transport writes, shutdown
+or handler callbacks. The caller must await Handle after abort to wait for the
+transport and task to finish. Explicit cancellation returns an Interrupted I/O
+error, skips graceful disconnect callbacks and may discard queued data;
+repeated abort calls are harmless. Without explicit abort, dropping Handle or
+cancelling connection setup retains upstream behavior. No global inactivity
+timeout is changed. Real-session tests distinguish Drop-only from explicit
+abort while a write is confirmed Pending.
 
 The initial local import appended one LF to `LICENSE.txt`; review follow-up
 restores the exact 11,358-byte origin file identified above, without changing

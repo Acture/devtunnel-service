@@ -1066,12 +1066,23 @@ async fn start_reading<R: AsyncRead + Unpin>(
 pub struct RunningSession<H: Handler> {
     handle: Handle,
     join: JoinHandle<Result<(), H::Error>>,
+    abort: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl<H: Handler> RunningSession<H> {
     /// Returns a new handle for the session.
     pub fn handle(&self) -> Handle {
         self.handle.clone()
+    }
+
+    /// Stop the actual session task, including a pending handler callback.
+    /// Await this RunningSession afterwards to wait for its resources to drop.
+    /// This is cancellation, not a graceful SSH disconnect; queued data may be
+    /// discarded. Dropping RunningSession alone retains the upstream behavior.
+    pub fn abort(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            let _ = abort.send(());
+        }
     }
 }
 
@@ -1130,9 +1141,19 @@ where
 
     session.begin_rekey()?;
 
-    let join = russh_util::runtime::spawn(session.run(stream, handler));
+    let (abort, aborted) = tokio::sync::oneshot::channel();
+    let join = russh_util::runtime::spawn(async move {
+        tokio::select! {
+            result = session.run(stream, handler) => result,
+            Ok(()) = aborted => Ok(()),
+        }
+    });
 
-    Ok(RunningSession { handle, join })
+    Ok(RunningSession {
+        handle,
+        join,
+        abort: Some(abort),
+    })
 }
 
 async fn read_ssh_id<R: AsyncRead + Unpin>(

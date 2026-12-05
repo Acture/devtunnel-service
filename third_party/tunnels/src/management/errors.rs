@@ -6,7 +6,7 @@ use std::{error::Error, fmt::Display};
 use reqwest::StatusCode;
 use url::Url;
 
-use crate::contracts::ProblemDetails;
+use crate::contracts::{ProblemDetails, TunnelListByRegion};
 
 /// Type of result returned from HTTP operations.
 pub type HttpResult<R> = Result<R, HttpError>;
@@ -20,6 +20,12 @@ pub enum HttpError {
     ResponseError(Box<ResponseError>),
     /// An error was returned from the authorization callback.
     AuthorizationError(String),
+    /// A required argument is missing or invalid; no request was sent.
+    InvalidArgument(&'static str),
+    /// The service supplied an invalid or unsafe continuation.
+    InvalidContinuation(&'static str),
+    /// A region failed during a list operation, including its original details.
+    RegionError(Box<TunnelListByRegion>),
 }
 
 impl Error for HttpError {
@@ -37,6 +43,15 @@ impl Display for HttpError {
             HttpError::ConnectionError(e) => write!(f, "connection error: {}", e),
             HttpError::ResponseError(e) => write!(f, "response error: {}", e),
             HttpError::AuthorizationError(e) => write!(f, "authorization error: {}", e),
+            HttpError::InvalidArgument(e) => write!(f, "invalid argument: {}", e),
+            HttpError::InvalidContinuation(e) => write!(f, "invalid continuation: {}", e),
+            HttpError::RegionError(region) => write!(
+                f,
+                "region {} (cluster {}) failed: {:?}",
+                region.region_name.as_deref().unwrap_or("<unknown>"),
+                region.cluster_id.as_deref().unwrap_or("<unknown>"),
+                region.error,
+            ),
         }
     }
 }

@@ -134,6 +134,9 @@ where
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if let Some((v, s)) = self.readbuf.take_data() {
             return self.readbuf.put_data(buf, v, s);
         }
@@ -196,10 +199,10 @@ where
                     self.ping_timer.as_mut().reset(deadline);
 
                     match msg {
-                        tungstenite::Message::Text(text) => {
+                        tungstenite::Message::Text(text) if !text.is_empty() => {
                             return self.readbuf.put_data(buf, text.as_bytes().to_vec(), 0);
                         }
-                        tungstenite::Message::Binary(bin) => {
+                        tungstenite::Message::Binary(bin) if !bin.is_empty() => {
                             return self.readbuf.put_data(buf, bin.into(), 0);
                         }
                         tungstenite::Message::Close(_) => return Poll::Ready(Ok(())),
@@ -318,13 +321,14 @@ pub(crate) fn build_websocket_request(
 ) -> Result<tungstenite::handshake::client::Request, TunnelError> {
     let url =
         reqwest::Url::try_from(url).map_err(|e| TunnelError::InvalidHostEndpoint(e.to_string()))?;
-    let host = url
-        .host()
-        .ok_or_else(|| TunnelError::InvalidHostEndpoint("missing host".to_string()))?;
+    if url.host().is_none() {
+        return Err(TunnelError::InvalidHostEndpoint("missing host".to_string()));
+    }
+    let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
 
     let mut req = tungstenite::handshake::client::Request::builder()
         .method("GET")
-        .header("Host", host.to_string())
+        .header("Host", authority)
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")
@@ -344,6 +348,7 @@ pub(crate) fn build_websocket_request(
 
 #[cfg(test)]
 mod test {
+    include!("ws_review_tests.rs");
     use std::time::Duration;
 
     use futures_util::{StreamExt, TryStreamExt};

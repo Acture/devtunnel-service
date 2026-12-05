@@ -4,6 +4,28 @@ use crate::keys::pkcs8::{decode_pkcs8, encode_pkcs8_encrypted};
 
 use super::decode_secret_key;
 
+fn review_encrypted_explicit_sec1_roundtrip(pem: &str) {
+    use der::Encode;
+    let (_, doc) = der::SecretDocument::from_pem(pem).unwrap();
+    let parameters =
+        pkcs5::pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(10, b"fixture-salt", [0; 16])
+            .unwrap();
+    let encrypted = parameters
+        .encrypt(b"fixture-password", doc.as_bytes())
+        .unwrap();
+    let envelope = pkcs8::EncryptedPrivateKeyInfoRef {
+        encryption_algorithm: parameters.into(),
+        encrypted_data: der::asn1::OctetStringRef::new(&encrypted).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    let expected = decode_pkcs8(doc.as_bytes(), None).unwrap();
+    let actual = decode_pkcs8(&envelope, Some(b"fixture-password")).unwrap();
+    assert_eq!(actual, expected);
+    assert!(decode_pkcs8(&envelope, Some(b"wrong-password")).is_err());
+    assert!(decode_pkcs8(&envelope, None).is_err());
+}
+
 #[test]
 fn test_ec_private_key() {
     let key = r#"-----BEGIN EC PRIVATE KEY-----
@@ -40,12 +62,20 @@ K84zV2sxXs7LtkBoN79R9QIhAP////8AAAAA//////////+85vqtpxeehPO5ysL8\n\
 YyVRAgEBoUQDQgAEqZqnpFc/+9yfQh7B/sx5dms/sccAtE+PoGTqAa4y399K1S0H\n\
 b6KBhA+L9No0qBbsdpwaMewJChyf5AIft0Un3A==\n\
 -----END EC PRIVATE KEY-----";
+    review_encrypted_explicit_sec1_roundtrip(key);
     let result = decode_secret_key(key, None);
-    assert!(result.is_ok(), "Failed to parse EC key with full domain params: {:?}", result.err());
+    assert!(
+        result.is_ok(),
+        "Failed to parse EC key with full domain params: {:?}",
+        result.err()
+    );
     let pk = result.unwrap();
-    assert_eq!(pk.algorithm(), Algorithm::Ecdsa {
-        curve: ssh_key::EcdsaCurve::NistP256,
-    });
+    assert_eq!(
+        pk.algorithm(),
+        Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        }
+    );
 }
 
 #[test]
@@ -69,21 +99,35 @@ ERfIfoSaPbVtCanBcJ4xIPvxaarrGhWCj1B3mjmSDv4B1DDMQiD6jggxZrzg+kRC\n\
 vVH8f9/FHwjQjBWEtctiQzPShusqnD5I3hTBBbX/qh0XaLcLMz0bA0o/HHQ+0xUw\n\
 Aak=\n\
 -----END EC PRIVATE KEY-----";
+    review_encrypted_explicit_sec1_roundtrip(key);
     let result = decode_secret_key(key, None);
-    assert!(result.is_ok(), "Failed to parse P-521 key with full domain params: {:?}", result.err());
+    assert!(
+        result.is_ok(),
+        "Failed to parse P-521 key with full domain params: {:?}",
+        result.err()
+    );
     let pk = result.unwrap();
-    assert_eq!(pk.algorithm(), Algorithm::Ecdsa {
-        curve: ssh_key::EcdsaCurve::NistP521,
-    });
+    assert_eq!(
+        pk.algorithm(),
+        Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP521,
+        }
+    );
 }
 
 #[test]
 fn test_ec_malformed_der_returns_error() {
     // Completely invalid data — not valid SEC1 or PKCS#8
-    let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----", None);
+    let result = decode_secret_key(
+        "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----",
+        None,
+    );
     assert!(result.is_err(), "Should fail on malformed DER");
 
     // Truncated SEC1 key
-    let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nMIIBaAIBAQQg\n-----END EC PRIVATE KEY-----", None);
+    let result = decode_secret_key(
+        "-----BEGIN EC PRIVATE KEY-----\nMIIBaAIBAQQg\n-----END EC PRIVATE KEY-----",
+        None,
+    );
     assert!(result.is_err(), "Should fail on truncated key");
 }

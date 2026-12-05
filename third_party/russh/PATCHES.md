@@ -17,7 +17,7 @@ root lockfile controls its dependencies. `UPSTREAM-SHA256.json` records original
 release files, not the locally patched files; it is unchanged by local fixes.
 The normalized release Cargo.toml and Cargo.toml.orig are intact.
 
-Five source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
+Six source files change behavior. In `src/negotiation.rs`, the Microsoft relay's outer SSH
 session runs inside authenticated TLS WebSocket transport and explicitly uses
 `kex=none`, `cipher=none`, `host-key=none`. Current ssh-key's Algorithm type cannot
 represent that last name. The compatibility extension treats **empty key and
@@ -62,6 +62,16 @@ already-supported explicit SEC1 document; it does not add support for other
 explicit PKCS#8 algorithm-parameter formats. Reader unit regressions and
 P-256/P-521 encrypted SEC1 cases (including wrong passwords) accompany these
 changes. Upstream source manifests, versions and licenses remain unchanged.
+
+Independent-review follow-up: `src/server/mod.rs` adds the explicit
+`RunningSession::abort()` cancellation operation. Its signal is selected inside
+the actual spawned session task, so cancellation drops a blocked handler and
+its transport; awaiting RunningSession then waits for that cleanup. This is an
+additive public API. Cancellation can discard data not yet delivered to the
+application; ordinary EOF/drain and dropping RunningSession without requesting
+abort keep their existing behavior. The SDK uses this operation when the outer
+relay channel/session is gone, rather than aborting an await-wrapper and leaving
+the real session running. No runtime crate or dependency is replaced.
 
 The initial local import appended one LF to `LICENSE.txt`; review follow-up
 restores the exact 11,358-byte origin file identified above, without changing

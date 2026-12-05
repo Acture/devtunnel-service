@@ -94,6 +94,65 @@ Ready-review follow-up (December 2026):
   registration concurrency, reader wakeups and pagination errors. They use
   fixture credentials and loopback/in-memory transports only.
 
+Independent-review follow-up (R1–R5):
+
+- Relay supervisors own cancellable inner session futures and await the actual
+  russh tasks on shutdown, including a handler blocked on the bounded incoming
+  queue. Explicit close and Drop use the same supervisor; cancelling close does
+  not cancel cleanup. The outer client handle stays alive until its SSH task
+  ends. Nested errors are logged and supervisor JoinError is returned instead
+  of silently succeeding. Explicit close still returns a disconnect enqueue
+  error; normal incoming EOF drains queued application bytes.
+- Automatic TCP forwarding treats SSH EOF as TCP write-half shutdown and TCP
+  EOF as SSH outgoing EOF. Both directions finish before normal full close;
+  full channel/session closure cancels outstanding connect/read/write work.
+  Connection refusal, reset and session cancellation remain errors internally
+  and are logged by the existing background forwarder. No public send/recv
+  signature changes. Raw callers can still reply after incoming EOF.
+- Continuations retain server-supplied parameters, including ordered duplicate
+  values. Only missing list-wide selection/projection options, global routing
+  and API version are inherited; the initial page limit is not reapplied.
+  Relative links resolve against the final same-origin response URL. Cycle
+  canonicalization sorts keys stably without reordering a repeated key's values.
+- The default pagination transport rejects cross-origin redirects before a next
+  hop is sent, and bounds same-origin redirect chains. The SDK retains its
+  original default transport for single-request APIs. `client_builder` preserves the
+  caller's TLS/proxy/timeout/default-header settings and explicitly replaces
+  only the redirect policy with that policy; both API kinds use clones of this
+  same configured client, not a replacement default client. reqwest 0.13.5 stores its policy
+  in the private client service; it exposes neither policy inspection/rebuild
+  for Client nor a per-request redirect override. Therefore `.client(Client)`
+  still uses that exact client for single-request APIs, but the three paginated
+  list APIs return `HttpError::InvalidArgument` before their HTTP request.
+  This is an intentional behavior compatibility change, not transparent
+  compatibility for existing external list consumers. Even an already-built
+  no-redirect client cannot be verified through the locked public API.
+
+  Migrate configuration before building the reqwest client:
+
+  ```rust,no_run
+  let http = reqwest::Client::builder()
+      .timeout(std::time::Duration::from_secs(30));
+  // Apply the same TLS roots, proxy and other settings to `http` as before.
+  let mut builder = tunnels::management::new_tunnel_management("my-app");
+  builder.client_builder(http)?;
+  let client: tunnels::management::TunnelManagementClient = builder.into();
+  # Ok::<(), reqwest::Error>(())
+  ```
+
+  Building from an existing management client preserves this policy capability;
+  passing a new opaque Client resets it. Blocked redirects propagate through
+  the existing `ConnectionError` variant. The application uses the SDK default
+  client and does not call these list APIs; repository custom-client list test
+  fixtures use the new builder entrypoint. The compatibility choice remains a
+  local candidate for independent review.
+- Tests use actual bounded-send arrival, normal/reverse half-close, actual TCP
+  errors, outgoing URI assertions, same-origin chains and zero cross-origin
+  connections. The four-mode lifecycle test retains its success assertions and
+  records only application stages, times, completion state and error categories.
+  Historical ConnectionReset diagnostics and their remaining attribution limits
+  belong to the implementation report; a green run alone is not a root-cause proof.
+
 Maintenance: diff this directory against the exact official commit above before
 refreshing it. Prefer an official SDK release supporting maintained russh when
 available; rerun the local protocol tests and the native architecture CI before

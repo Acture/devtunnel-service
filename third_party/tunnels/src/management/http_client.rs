@@ -28,6 +28,7 @@ use crate::management::policy_provider::get_policy_header_value;
 #[derive(Clone)]
 pub struct TunnelManagementClient {
     client: Client,
+    pagination_client: Option<Client>,
     authorization: Arc<Box<dyn AuthorizationProvider>>,
     pub(crate) user_agent: HeaderValue,
     environment: TunnelServiceProperties,
@@ -72,22 +73,51 @@ fn continuation_url(initial: &Url, current: &Url, link: &str) -> HttpResult<Url>
             "URL must use the original origin without userinfo or fragment",
         ));
     }
-    // Preserve caller filters, API version, global routing and the requested
-    // limit exactly once even if the continuation only supplies a cursor.
-    let original: Vec<_> = initial
+    // The service owns pagination (including duplicate cursor/limit values).
+    // Only fill missing list-wide selection/projection options: their public
+    // contract applies to every returned object. Never reapply the first-page
+    // limit or overwrite a parameter supplied by the service.
+    let supplied: HashSet<_> = next
         .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .map(|(key, _)| key.into_owned())
         .collect();
-    let continuation: Vec<_> = next
-        .query_pairs()
-        .filter(|(key, _)| !original.iter().any(|(initial_key, _)| key == initial_key))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    next.set_query(None);
-    next.query_pairs_mut()
-        .extend_pairs(original)
-        .extend_pairs(continuation);
+    for (key, value) in initial.query_pairs() {
+        if !supplied.contains(key.as_ref())
+            && matches!(
+                key.as_ref(),
+                "global"
+                    | "api-version"
+                    | "labels"
+                    | "allLabels"
+                    | "includePorts"
+                    | "includeAccessControl"
+                    | "tokenScopes"
+            )
+        {
+            next.query_pairs_mut().append_pair(&key, &value);
+        }
+    }
     Ok(next)
+}
+
+fn list_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        if attempt.previous().len() >= 10 {
+            attempt.error("redirect limit exceeded")
+        } else if attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == next.origin())
+            && next.username().is_empty()
+            && next.password().is_none()
+            && next.fragment().is_none()
+        {
+            attempt.follow()
+        } else {
+            attempt.error("redirect must remain on the original origin")
+        }
+    })
 }
 
 impl TunnelManagementClient {
@@ -97,6 +127,7 @@ impl TunnelManagementClient {
         TunnelClientBuilder {
             authorization: self.authorization.clone(),
             client: Some(self.client.clone()),
+            pagination_client: self.pagination_client.clone(),
             user_agent: self.user_agent.clone(),
             environment: self.environment.clone(),
             api_version: self.api_version.clone(),
@@ -343,16 +374,20 @@ impl TunnelManagementClient {
     where
         P: DeserializeOwned,
     {
+        let client = self.pagination_client.as_ref().ok_or(HttpError::InvalidArgument(
+                "list APIs require a redirect-controlled client; configure client_builder instead of client",
+            ))?;
         let mut url = template.url().clone();
         let mut seen = HashSet::new();
         let mut values = Vec::new();
         loop {
-            // Query order is immaterial for cycle detection.
+            // Canonicalize key order, retaining the order of repeated values:
+            // the service may use an ordered multi-value cursor.
             let mut pairs: Vec<_> = url
                 .query_pairs()
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
-            pairs.sort();
+            pairs.sort_by(|left, right| left.0.cmp(&right.0));
             let mut canonical = url.clone();
             canonical.set_query(None);
             canonical.query_pairs_mut().extend_pairs(&pairs);
@@ -363,12 +398,13 @@ impl TunnelManagementClient {
                 "GET request cannot be cloned",
             ))?;
             *request.url_mut() = url.clone();
-            let (page, next) = unpack(self.execute_json(feature, request).await?)?;
+            let (response, response_url) = self.execute_json_at(client, feature, request).await?;
+            let (page, next) = unpack(response)?;
             values.extend(page);
             let Some(next) = next else {
                 return Ok(values);
             };
-            url = continuation_url(template.url(), &url, &next)?;
+            url = continuation_url(template.url(), &response_url, &next)?;
         }
     }
 
@@ -449,8 +485,23 @@ impl TunnelManagementClient {
     }
 
     /// Sends the request and deserializes a JSON response
-    #[cfg(feature = "instrumentation")]
     async fn execute_json<T>(&self, feature: &'static str, request: Request) -> HttpResult<T>
+    where
+        T: DeserializeOwned,
+    {
+        self.execute_json_at(&self.client, feature, request)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// Also retains the final URL for relative links after trusted redirects.
+    #[cfg(feature = "instrumentation")]
+    async fn execute_json_at<T>(
+        &self,
+        client: &Client,
+        feature: &'static str,
+        request: Request,
+    ) -> HttpResult<(T, Url)>
     where
         T: DeserializeOwned,
     {
@@ -464,7 +515,7 @@ impl TunnelManagementClient {
         let cx = opentelemetry::Context::current_with_span(span);
         let guard = cx.clone().attach();
 
-        let res = self.execute_json_simple(request).await;
+        let res = self.execute_json_simple(client, request).await;
         if let Err(e) = &res {
             cx.span().record_error(e);
         }
@@ -506,26 +557,38 @@ impl TunnelManagementClient {
 
     /// Sends the request and deserializes a JSON response
     #[cfg(not(feature = "instrumentation"))]
-    async fn execute_json<T>(&self, _: &'static str, request: Request) -> HttpResult<T>
+    async fn execute_json_at<T>(
+        &self,
+        client: &Client,
+        _: &'static str,
+        request: Request,
+    ) -> HttpResult<(T, Url)>
     where
         T: DeserializeOwned,
     {
-        self.execute_json_simple(request).await
+        self.execute_json_simple(client, request).await
     }
 
-    async fn execute_json_simple<T>(&self, request: Request) -> HttpResult<T>
+    async fn execute_json_simple<T>(
+        &self,
+        client: &Client,
+        request: Request,
+    ) -> HttpResult<(T, Url)>
     where
         T: DeserializeOwned,
     {
         let url_clone = request.url().clone();
-        let res = self
-            .client
+        let res = client
             .execute(request)
             .await
             .map_err(HttpError::ConnectionError)?;
 
         if res.status().is_success() {
-            res.json::<T>().await.map_err(HttpError::ConnectionError)
+            let response_url = res.url().clone();
+            res.json::<T>()
+                .await
+                .map(|value| (value, response_url))
+                .map_err(HttpError::ConnectionError)
         } else {
             let request_id = res
                 .headers()
@@ -803,6 +866,7 @@ where
 pub struct TunnelClientBuilder {
     authorization: Arc<Box<dyn AuthorizationProvider>>,
     client: Option<Client>,
+    pagination_client: Option<Client>,
     user_agent: HeaderValue,
     environment: TunnelServiceProperties,
     api_version: String,
@@ -819,6 +883,7 @@ pub fn new_tunnel_management(user_agent: &str) -> TunnelClientBuilder {
             Authorization::Anonymous,
         ))),
         client: None,
+        pagination_client: None,
         user_agent: HeaderValue::from_str(&full_user_agent).unwrap(),
         environment: env_production(),
         api_version: API_VERSIONS[0].to_owned(),
@@ -885,9 +950,26 @@ impl TunnelClientBuilder {
         self
     }
 
+    /// Uses this client unchanged for single-request APIs. List APIs fail before
+    /// I/O because reqwest cannot inspect or replace an already-built client's
+    /// redirect policy. Use `client_builder` to enable secure pagination.
     pub fn client(&mut self, client: Client) -> &mut Self {
         self.client = Some(client);
+        self.pagination_client = None;
         self
+    }
+
+    /// Preserves the supplied TLS, proxy, timeout and other builder settings,
+    /// replacing only its redirect policy with a bounded same-origin policy.
+    /// This explicitly enables all list APIs without a second/default client.
+    pub fn client_builder(
+        &mut self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<&mut Self, reqwest::Error> {
+        let client = builder.redirect(list_redirect_policy()).build()?;
+        self.client = Some(client.clone());
+        self.pagination_client = Some(client);
+        Ok(self)
     }
 
     pub fn environment(&mut self, environment: TunnelServiceProperties) -> &mut Self {
@@ -902,9 +984,24 @@ impl TunnelClientBuilder {
 
 impl From<TunnelClientBuilder> for TunnelManagementClient {
     fn from(builder: TunnelClientBuilder) -> Self {
+        let (client, pagination_client) = match builder.client {
+            Some(client) => (client, builder.pagination_client),
+            // No caller-supplied transport exists here. Preserve the original
+            // single-request behavior and constrain only default pagination.
+            None => (
+                Client::default(),
+                Some(
+                    Client::builder()
+                        .redirect(list_redirect_policy())
+                        .build()
+                        .expect("default pagination HTTP client"),
+                ),
+            ),
+        };
         TunnelManagementClient {
             authorization: builder.authorization,
-            client: builder.client.unwrap_or_default(),
+            client,
+            pagination_client,
             user_agent: builder.user_agent,
             environment: builder.environment,
             api_version: builder.api_version,
@@ -1465,12 +1562,11 @@ mod tests {
     ) -> super::TunnelManagementClient {
         let http_client = reqwest::Client::builder()
             .resolve("recommended.localhost", server.address)
-            .resolve("explicit.localhost", server.address)
-            .build()
-            .unwrap();
+            .resolve("explicit.localhost", server.address);
         let mut builder = super::new_tunnel_management("rs-sdk-tests");
         builder
-            .client(http_client)
+            .client_builder(http_client)
+            .unwrap()
             .environment(TunnelServiceProperties {
                 service_uri: format!("http://localhost:{}/", server.address.port()),
                 service_app_id: String::new(),

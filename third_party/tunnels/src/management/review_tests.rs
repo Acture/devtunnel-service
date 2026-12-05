@@ -1,4 +1,5 @@
 // Local regressions for the public management methods (no cloud credentials).
+include!("pagination_review_tests.rs");
 async fn list_continuation_case(kind: u8) {
     let page = |id: u16, next: &str| {
         let value = if kind == 2 {
@@ -50,7 +51,6 @@ async fn list_continuation_case(kind: u8) {
         let pairs: Vec<_> = url.query_pairs().collect();
         for (name, value) in [
             ("includePorts", "true"),
-            ("limit", "5"),
             ("labels", "local"),
             ("api-version", "2023-09-27-preview"),
         ] {
@@ -69,6 +69,9 @@ async fn list_continuation_case(kind: u8) {
         }
         if index == 1 {
             assert!(pairs.iter().any(|(key, val)| key == "skip" && val == "1"));
+            assert!(!pairs.iter().any(|(key, _)| key == "limit"));
+        } else {
+            assert!(pairs.iter().any(|(key, val)| key == "limit" && val == "5"));
         }
     }
 }

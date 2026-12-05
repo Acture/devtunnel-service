@@ -315,17 +315,23 @@ mod tests {
 			cli.renew().await.unwrap_err().to_string(),
 			format!("RuntimeError: devtunnel update failed with exit 3; {advice}")
 		);
+		assert_eq!(fake.calls().len(), 2);
 	}
 
 	#[tokio::test]
 	async fn signal_exit_is_negative() {
 		let fake = FakeCli::new("signal", "kill -9 $$");
 		let error = fake.cli().renew().await.unwrap_err();
-		assert!(
-			error
-				.to_string()
-				.starts_with("RuntimeError: devtunnel update failed with exit -9;")
+		assert_eq!(
+			error.to_string(),
+			"RuntimeError: devtunnel update failed with exit -9; check the CLI login and tunnel permissions under the service's Unix user"
 		);
+		let error = fake.cli().host_token().await.unwrap_err();
+		assert_eq!(
+			error.to_string(),
+			"RuntimeError: devtunnel token failed with exit -9; check the CLI login and tunnel permissions under the service's Unix user"
+		);
+		assert_eq!(fake.calls().len(), 2);
 	}
 
 	#[tokio::test]

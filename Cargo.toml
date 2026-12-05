@@ -2,7 +2,7 @@
 name = "devtunnel-service"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Run an existing persistent Microsoft Dev Tunnel as a Linux systemd user service"
 license = "AGPL-3.0-only"
 authors = ["Acture <acturea@gmail.com>"]
@@ -18,9 +18,8 @@ clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.47", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
-# Microsoft publishes the Rust SDK only in this repository; the crates.io crate of
-# the same name is a third-party upload. Pin a reviewed revision.
-tunnels = { git = "https://github.com/microsoft/dev-tunnels", rev = "bb2a7dbdc56312b01b86be6eb8ce9cda7bb932a2", features = ["connections", "vendored-openssl"] }
+# Official SDK snapshot with the maintained SSH dependency adapter; see third_party/tunnels/PATCHES.md.
+tunnels = { path = "third_party/tunnels", features = ["connections", "vendored-openssl"] }
 
 [dev-dependencies]
 tokio = { version = "1.47", features = ["test-util"] }
@@ -29,3 +28,13 @@ tokio = { version = "1.47", features = ["test-util"] }
 lto = true
 codegen-units = 1
 strip = true
+
+[workspace]
+members = ["third_party/tunnels"]
+default-members = [".", "third_party/tunnels"]
+exclude = ["third_party/russh"]
+resolver = "3"
+
+[patch.crates-io]
+# Upstream 0.65.4 security fixes, plus the relay none-key compatibility adapter.
+russh = { path = "third_party/russh" }

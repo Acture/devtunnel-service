@@ -183,6 +183,11 @@ fn read_error(error: &HttpError) -> Error {
 		HttpError::AuthorizationError(message) => Error::runtime(format!(
 			"Cannot authorize the tunnel service request: {message}"
 		)),
+		HttpError::InvalidArgument(message) => Error::value(*message),
+		HttpError::InvalidContinuation(_) | HttpError::RegionError(_) => Error::runtime(format!(
+			"Cannot read the tunnel service response: {}",
+			sdk_text(error)
+		)),
 	}
 }
 
@@ -575,7 +580,13 @@ mod tests {
 				"Tunnel service rejected the request (HTTP 409)".to_owned(),
 			),
 		] {
-			let error = status_error(code);
+			let response = tunnels::management::ResponseError {
+				url: "https://example.invalid/tunnels/example".parse().unwrap(),
+				status_code: u16::try_from(code).unwrap().try_into().unwrap(),
+				data: Some("response body".to_owned()),
+				request_id: Some("request-id".to_owned()),
+			};
+			let error = read_error(&HttpError::ResponseError(Box::new(response)));
 			assert_eq!(error.to_string(), format!("RuntimeError: {message}"));
 			assert_eq!(error.is_transient(), transient, "{code}");
 		}
